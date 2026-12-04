@@ -1,0 +1,307 @@
+<!DOCTYPE html>
+<html lang="zh-Hant-TW">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#18212b">
+  <title>備品管理</title>
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="icon" href="icons/icon-192.png">
+  <link rel="apple-touch-icon" href="icons/icon-180.png">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <div id="mockBanner" hidden>模擬模式：資料只存在這台電腦的瀏覽器，不會寫入後台</div>
+  <header id="topbar">
+    <div class="brand">備品管理</div>
+    <div id="storeLabel"></div>
+    <button id="adminBadge" hidden>管理者</button>
+  </header>
+
+  <main>
+    <!-- 裝置綁定 -->
+    <section data-view="bind" hidden>
+      <div class="card">
+        <h2 style="margin-top:0">綁定這台裝置</h2>
+        <p class="muted">第一次使用要輸入裝置碼。每個裝置碼只能綁定一台手機或平板。</p>
+        <label class="field"><span>裝置碼</span>
+          <input id="bindCode" type="text" autocomplete="off" autocapitalize="characters" placeholder="例如 TD01">
+        </label>
+        <button id="bindBtn" class="btn block">綁定</button>
+      </div>
+    </section>
+
+    <!-- 首頁 -->
+    <section data-view="home" hidden>
+      <div id="homeStore">
+        <div id="homeOpening"></div>
+        <div class="card">
+          <div class="staffbox">
+            <input id="staffInput" type="text" maxlength="1" autocomplete="off" autocapitalize="characters" aria-label="人員代碼">
+            <div class="who" id="staffWho"></div>
+          </div>
+        </div>
+        <div class="bigbtns">
+          <button class="big in" data-go="scan:入庫" data-needstaff>入庫<small>備品送到店</small></button>
+          <button class="big out" data-go="scan:取用" data-needstaff>取用<small>拆開夾鏈袋</small></button>
+          <button class="big rec" data-go="records" data-needstaff>記錄</button>
+          <button class="big count" id="btnCount" hidden data-needstaff>盤點</button>
+        </div>
+      </div>
+      <div id="homeAdminOnly" class="card center" hidden>
+        <p>這是管理用裝置，請先登入。</p>
+        <button class="btn block" data-go="adminLogin">管理登入</button>
+      </div>
+      <div class="homefoot">
+        <button class="link" id="btnRecycle">回收盒異常回報</button>
+        <button class="link small" id="btnAdminEntry">管理登入</button>
+      </div>
+    </section>
+
+    <!-- 入庫／取用 -->
+    <section data-view="scan" hidden>
+      <div class="viewhead scanhead" id="scanHead">
+        <button class="back" data-back>← 返回</button>
+        <h2 id="scanTitle">入庫</h2>
+        <span class="muted small" id="scanStaff"></span>
+      </div>
+      <div id="scanOpening"></div>
+      <div class="camwrap" id="camWrap">
+        <video id="camVideo" playsinline muted></video>
+        <div class="aim" id="camAim" hidden></div>
+        <div class="camoff" id="camOff">
+          <div>按下方按鈕開啟鏡頭，或直接用掃碼槍掃描</div>
+          <button class="btn" id="camStart">開啟鏡頭</button>
+        </div>
+      </div>
+      <div id="scanCard"></div>
+      <div class="manual">
+        <input id="manualCode" type="text" autocomplete="off" autocapitalize="characters" placeholder="條碼壞了可手動輸入代碼">
+        <button class="btn ghost" id="manualAdd">加入</button>
+      </div>
+      <div class="card" id="scanPick" style="margin-top:14px" hidden>
+        <h3>從清單挑選</h3>
+        <div class="muted small" id="pickHint"></div>
+        <select id="pickCat" style="margin:8px 0"></select>
+        <div id="pickList"></div>
+      </div>
+      <div class="card" style="margin-top:14px">
+        <h3 id="scanListTitle">已掃描</h3>
+        <ul class="list" id="scanList"></ul>
+      </div>
+      <div class="totalbar">
+        <div class="t">共 <b id="scanTotal">0</b> 件</div>
+        <button class="btn" id="scanSubmit" disabled>送出</button>
+      </div>
+    </section>
+
+    <!-- 送出結果 -->
+    <section data-view="done" hidden>
+      <div class="card center">
+        <div style="font-size:56px">✅</div>
+        <h2 id="doneTitle" style="margin:4px 0"></h2>
+        <ul class="list" id="doneList" style="text-align:left"></ul>
+        <div class="row" style="margin-top:14px">
+          <button class="btn ghost grow" id="doneAgain">再掃一批</button>
+          <button class="btn grow" data-go="home" id="doneHome">回首頁</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- 記錄 -->
+    <section data-view="records" hidden>
+      <div class="viewhead">
+        <button class="back" data-back>← 返回</button>
+        <h2>記錄</h2>
+        <button class="link" id="recReload">重新整理</button>
+      </div>
+      <div class="seg" id="recSeg">
+        <button data-mode="mine" class="on">我的今日</button>
+        <button data-mode="store">全店今日</button>
+        <button data-mode="shift">本班取用</button>
+      </div>
+      <div id="recSummary"></div>
+      <div class="card" id="recList"></div>
+    </section>
+
+    <!-- 管理登入 -->
+    <section data-view="adminLogin" hidden>
+      <div class="viewhead">
+        <button class="back" data-back>← 返回</button>
+        <h2>管理登入</h2>
+      </div>
+      <div class="card">
+        <label class="field"><span>代碼</span>
+          <input id="admCode" type="text" maxlength="4" autocomplete="off" autocapitalize="characters">
+        </label>
+        <label class="field"><span>密碼</span>
+          <input id="admPw" type="password" autocomplete="current-password">
+        </label>
+        <button class="btn block" id="admLoginBtn">登入</button>
+        <p class="muted small">閒置 30 分鐘會自動登出。</p>
+      </div>
+    </section>
+
+    <!-- 管理首頁 -->
+    <section data-view="admin" hidden>
+      <div class="viewhead">
+        <button class="back" data-go="home">← 首頁</button>
+        <h2 id="admTitle">管理</h2>
+        <button class="link" id="admLogout">登出</button>
+      </div>
+      <div class="menu">
+        <button data-go="overview"><span class="ic">📦</span>三店庫存總覽</button>
+        <button data-go="history"><span class="ic">🔎</span>紀錄查詢</button>
+        <button data-go="labels"><span class="ic">🏷️</span>列印條碼</button>
+        <button data-go="opening"><span class="ic">🚩</span>期初模式</button>
+        <button data-go="mgr"><span class="ic">🗄️</span>店長庫存</button>
+      </div>
+    </section>
+
+    <!-- 店長庫存（只有管理者看得到） -->
+    <section data-view="mgr" hidden>
+      <div class="viewhead">
+        <button class="back" data-go="admin">← 管理</button>
+        <h2>店長庫存</h2>
+        <button class="link" id="mgReload">重新整理</button>
+      </div>
+      <div class="banner info">只有管理者看得到。數量不算進任何一家店；出貨到店後，店員仍要在店裡掃「入庫」。</div>
+      <div class="card">
+        <label class="field"><span>位置</span><select id="mgLoc"></select></label>
+        <div id="mgOpening"></div>
+        <div class="row">
+          <button class="btn in grow" id="mgIn">進貨</button>
+          <button class="btn out grow" id="mgOut">出貨到門市</button>
+          <button class="btn ghost grow" id="mgMove">調撥</button>
+        </div>
+      </div>
+      <div class="card">
+        <div class="row wrap">
+          <select id="mgCat" class="grow" style="width:auto"></select>
+          <label class="row small"><input type="checkbox" id="mgHas"> 只看有庫存</label>
+          <label class="row small"><input type="checkbox" id="mgShort"> 只看缺少</label>
+        </div>
+        <div id="mgSummary" class="small muted" style="margin-top:8px"></div>
+      </div>
+      <div class="card" style="padding:6px 10px">
+        <table class="ov" id="mgTable"></table>
+      </div>
+    </section>
+
+    <!-- 三店庫存總覽 -->
+    <section data-view="overview" hidden>
+      <div class="viewhead">
+        <button class="back" data-go="admin">← 管理</button>
+        <h2>三店庫存總覽</h2>
+        <button class="link" id="ovReload">重新整理</button>
+      </div>
+      <div class="card">
+        <div class="row wrap">
+          <select id="ovCat" class="grow" style="width:auto"></select>
+          <label class="row small"><input type="checkbox" id="ovShort"> 只看缺少</label>
+        </div>
+        <div id="ovSummary" class="small muted" style="margin-top:8px"></div>
+      </div>
+      <div class="card" style="padding:6px 10px">
+        <table class="ov" id="ovTable"></table>
+      </div>
+    </section>
+
+    <!-- 紀錄查詢 -->
+    <section data-view="history" hidden>
+      <div class="viewhead">
+        <button class="back" data-go="admin">← 管理</button>
+        <h2>紀錄查詢</h2>
+      </div>
+      <div class="card">
+        <div class="grid3">
+          <label class="field"><span>分店</span><select id="hStore"></select></label>
+          <label class="field"><span>類型</span><select id="hType"></select></label>
+          <label class="field"><span>人員</span><select id="hStaff"></select></label>
+        </div>
+        <label class="field"><span>品項</span><select id="hItem"></select></label>
+        <div class="row">
+          <label class="field grow"><span>從</span><input type="date" id="hFrom"></label>
+          <label class="field grow"><span>到</span><input type="date" id="hTo"></label>
+        </div>
+        <button class="btn block" id="hSearch">查詢</button>
+      </div>
+      <div id="hSummary" class="muted small" style="margin-bottom:8px"></div>
+      <div class="card" id="hList"></div>
+    </section>
+
+    <!-- 期初模式 -->
+    <section data-view="opening" hidden>
+      <div class="viewhead">
+        <button class="back" data-go="admin">← 管理</button>
+        <h2>期初模式</h2>
+      </div>
+      <div class="banner warn">開啟後，該店的「入庫」會記成「期初」。只在上線當天清點起始數量時使用，掃完記得關閉。</div>
+      <div class="card" id="openingList"></div>
+    </section>
+
+    <!-- 列印條碼 -->
+    <section data-view="labels" hidden>
+      <div class="viewhead">
+        <button class="back" data-go="admin">← 管理</button>
+        <h2>列印條碼</h2>
+      </div>
+      <div class="card">
+        <div class="printerbar">
+          <span class="dot" id="prDot"></span>
+          <span class="grow" id="prStatus">標籤機未連線</span>
+          <button class="btn ghost" id="prConnect">連線標籤機</button>
+        </div>
+        <details style="margin-top:8px">
+          <summary>列印設定與位置校正</summary>
+          <div class="grid3" style="margin-top:8px">
+            <label class="field"><span>濃度 (1–5)</span><select id="prDensity"></select></label>
+            <label class="field"><span>左右偏移 (點)</span><input type="number" id="prDx" step="4"></label>
+            <label class="field"><span>上下偏移 (點)</span><input type="number" id="prDy" step="4"></label>
+          </div>
+          <label class="row small"><input type="checkbox" id="prRotate"> 旋轉 180°</label>
+          <p class="muted small">8 點＝1 mm。正數往右／往下。標籤尺寸 40 × 30 mm。</p>
+        </details>
+      </div>
+      <div class="chips" id="lblCats"></div>
+      <div class="card">
+        <div class="row" style="margin-bottom:6px">
+          <button class="link" id="lblAll">全選這一類</button>
+          <button class="link" id="lblNone">全部取消</button>
+          <span class="grow"></span>
+          <label class="row small"><input type="checkbox" id="lblInactive"> 含停用</label>
+        </div>
+        <div id="lblList"></div>
+      </div>
+      <div class="card">
+        <h3>預覽</h3>
+        <div class="preview"><canvas id="lblPreview" width="320" height="240"></canvas></div>
+      </div>
+      <div class="totalbar">
+        <div class="t">共 <b id="lblTotal">0</b> 張</div>
+        <button class="btn" id="lblPrint" disabled>列印</button>
+      </div>
+    </section>
+  </main>
+
+  <div id="busy" hidden><div class="spinner"></div><div id="busyMsg">處理中…</div></div>
+  <div id="toast"></div>
+  <dialog id="dlg">
+    <div class="msg" id="dlgMsg"></div>
+    <div class="row">
+      <button class="btn ghost" id="dlgNo">取消</button>
+      <button class="btn" id="dlgYes">確定</button>
+    </div>
+  </dialog>
+  <dialog id="dlgChoose">
+    <div class="msg" id="chMsg"></div>
+    <div id="chList"></div>
+    <div class="row">
+      <button class="btn ghost" id="chNo">取消</button>
+    </div>
+  </dialog>
+
+  <script src="config.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>
