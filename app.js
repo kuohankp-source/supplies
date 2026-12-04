@@ -210,6 +210,7 @@ async function getMock() {
 
 async function api(action, payload = {}, opt = {}) {
   const body = Object.assign({ action, token: S.device?.token }, payload);
+  if (isMgrDevice() && ['submit', 'records', 'reverse'].includes(action) && !body.store) body.store = curStore();
   if (opt.admin) body.session = S.admin?.session;
   let res;
   try {
@@ -281,7 +282,7 @@ document.addEventListener('click', e => {
 
 function renderTopbar() {
   const d = S.device;
-  $('#storeLabel').textContent = d ? [storeName(d.store), d.name].filter(Boolean).join('・') : '';
+  $('#storeLabel').textContent = d ? [storeName(curStore()), d.name].filter(Boolean).join('・') : '';
   $('#adminBadge').hidden = !S.admin;
   if (S.admin) $('#adminBadge').textContent = '管理者：' + S.admin.name;
 }
@@ -333,7 +334,16 @@ async function refreshData(force) {
 
 // ───────────────────────── 首頁 ─────────────────────────
 
-function hasStore() { return ['D', 'S', 'M'].includes(S.device?.store); }
+// 目前做門市操作的店別：門市裝置固定本店；管理裝置可以自己選（存在這台裝置）
+function isMgrDevice() { return S.device?.role === '管理'; }
+function curStore() {
+  if (isMgrDevice()) {
+    const s = load('sup_opstore') || S.device?.store;
+    return ['D', 'S', 'M'].includes(s) ? s : '';
+  }
+  return S.device?.store || '';
+}
+function hasStore() { return ['D', 'S', 'M'].includes(curStore()); }
 
 function restoreStaff() {
   const s = load(KEY.staff);
@@ -350,9 +360,16 @@ function setStaff(code) {
 
 function renderHome() {
   restoreStaff();
+  const mgr = isMgrDevice();
+  $('#homePick').hidden = !mgr;
+  if (mgr) {
+    const cur = curStore();
+    $('#homePick').innerHTML = '<div class="muted small" style="margin-bottom:6px">管理裝置：選擇要操作的門市</div><div class="seg">' +
+      (S.data?.stores || []).map(s => `<button data-opstore="${esc(s.code)}" class="${s.code === cur ? 'on' : ''}">${esc(s.name)}</button>`).join('') + '</div>';
+  }
   const store = hasStore();
   $('#homeStore').hidden = !store;
-  $('#homeAdminOnly').hidden = store || !!S.admin;
+  $('#homeAdminOnly').hidden = store || mgr || !!S.admin;
   $('#btnRecycle').hidden = !store;
   $('#btnAdminEntry').textContent = S.admin ? '管理功能' : '管理登入';
   if (!store) return;
@@ -368,7 +385,7 @@ function renderHome() {
     who.innerHTML = '<div class="muted">輸入人員代碼（一個字母）</div>';
   }
   $$('[data-needstaff]').forEach(b => { b.disabled = !S.staff; });
-  $('#homeOpening').innerHTML = S.opening[S.device.store]
+  $('#homeOpening').innerHTML = S.opening[curStore()]
     ? '<div class="banner warn">期初模式開啟中：入庫會記為「期初」</div>' : '';
 }
 
@@ -397,6 +414,14 @@ $('#staffInput').addEventListener('input', e => {
 });
 
 $('#btnAdminEntry').addEventListener('click', () => show(S.admin ? 'admin' : 'adminLogin'));
+$('#homePick').addEventListener('click', e => {
+  const b = e.target.closest('[data-opstore]');
+  if (!b) return;
+  save('sup_opstore', b.dataset.opstore);
+  S.rec.records = [];
+  renderHome();
+  renderTopbar();
+});
 $('#btnRecycle').addEventListener('click', () => toast('回收盒異常回報會在第二階段開放'));
 
 // ───────────────────────── 入庫／取用 ─────────────────────────
@@ -452,7 +477,7 @@ ENTER.scan = opts => {
   $('#scanStaff').textContent = who.name;
   const opening = mgr
     ? kind === '進貨' && mgrOpening()[mgr.loc]
-    : kind === '入庫' && S.opening[S.device.store];
+    : kind === '入庫' && S.opening[curStore()];
   $('#scanOpening').innerHTML = (opening ? '<div class="banner warn">期初模式：這批會記為「期初」</div>' : '') +
     (mgr && kind === '出貨' ? '<div class="banner info">只扣店長庫存。送到店後，請店員在店裡另外掃「入庫」。</div>' : '');
   $('#scanSubmit').className = 'btn ' + (plus ? 'in' : 'out');
@@ -1317,7 +1342,7 @@ function fitText(g, text, cx, top, maxW, maxH, maxSize, minSize) {
 // 位置代號：A01～A06（A 箱第幾格）、A0、B、X、急救包。舊格式「備品A-1」會自動換算。
 function itemLoc(code) {
   const list = (S.data?.storeItems || []).filter(x => x.code === code);
-  const raw = (list.find(x => x.store === S.device?.store) || list[0])?.location || '';
+  const raw = (list.find(x => x.store === curStore()) || list[0])?.location || '';
   return locCode(raw);
 }
 function locCode(raw) {
