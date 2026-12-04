@@ -21,6 +21,7 @@ const KEY = {
   printer: 'sup_printer'
 };
 const ADMIN_IDLE_MS = 30 * 60 * 1000;
+const STAFF_IDLE_MS = 3 * 60 * 60 * 1000;   // 人員代碼閒置 3 小時自動清除
 const CATEGORY_ORDER = ['零配件', '文具', '消耗品', '營業用品', '紙本', '貼紙', '環境清潔', '急救用品'];
 
 const S = {
@@ -347,15 +348,49 @@ function hasStore() { return ['D', 'S', 'M'].includes(curStore()); }
 
 function restoreStaff() {
   const s = load(KEY.staff);
-  S.staff = s && s.date === todayStr() ? s : null;
+  S.staff = s && s.last && Date.now() - s.last < STAFF_IDLE_MS ? s : null;
 }
 
 function setStaff(code) {
   code = (code || '').trim().toUpperCase();
   const st = (S.data?.staff || []).find(s => s.code === code && s.active);
-  S.staff = st ? { code: st.code, name: st.name, date: todayStr() } : null;
+  S.staff = st ? { code: st.code, name: st.name, last: Date.now() } : null;
   save(KEY.staff, S.staff);
   return S.staff;
+}
+
+// 有操作就延長；閒置超過 3 小時自動清除人員（未送出的掃描會保留）
+function touchStaff() {
+  if (S.staff && Date.now() - (S.staff.last || 0) > 60 * 1000) {
+    S.staff.last = Date.now();
+    save(KEY.staff, S.staff);
+  }
+}
+function checkStaffIdle() {
+  if (!S.staff || Date.now() - (S.staff.last || 0) < STAFF_IDLE_MS) return;
+  if (S.view === 'scan' && S.scan && !S.scan.mgr) saveCart();
+  S.staff = null;
+  save(KEY.staff, null);
+  if (['scan', 'records', 'done'].includes(S.view) && !S.scan?.mgr) show('home');
+  else if (S.view === 'home') renderHome();
+  toast('閒置超過 3 小時，人員已自動登出；未送出的掃描都還在');
+}
+setInterval(checkStaffIdle, 60 * 1000);
+['pointerdown', 'keydown'].forEach(ev => document.addEventListener(ev, () => { checkStaffIdle(); touchStaff(); }, true));
+
+// 各人員未送出的入庫／取用（存在這台裝置，關掉網頁也不會不見）
+function pendingCarts() {
+  const pre = `${KEY.cart}_${curStore()}_`;
+  const out = [];
+  for (let i = 0; i < localStorage.length; i++) {
+    const k = localStorage.key(i);
+    if (!k.startsWith(pre)) continue;
+    const v = load(k);
+    if (!v?.lines?.length) continue;
+    const kind = k.slice(pre.length).split('_')[0];
+    out.push({ kind, staff: v.staff, n: v.lines.length });
+  }
+  return out;
 }
 
 function renderHome() {
@@ -385,6 +420,11 @@ function renderHome() {
     who.innerHTML = '<div class="muted">輸入人員代碼（一個字母）</div>';
   }
   $$('[data-needstaff]').forEach(b => { b.disabled = !S.staff; });
+  const pend = pendingCarts();
+  $('#homePending').innerHTML = pend.length
+    ? '<div class="banner warn">還沒送出：' + pend.map(p => `${esc(staffName(p.staff))} ${esc(p.kind)} ${p.n} 件`).join('、') +
+      '<div class="small" style="font-weight:400;margin-top:4px">輸入該人員代碼，再按入庫或取用就能接著掃、送出。</div></div>'
+    : '';
   $('#homeOpening').innerHTML = S.opening[curStore()]
     ? '<div class="banner warn">期初模式開啟中：入庫會記為「期初」</div>' : '';
 }
@@ -426,14 +466,15 @@ $('#btnRecycle').addEventListener('click', () => toast('回收盒異常回報會
 
 // ───────────────────────── 入庫／取用 ─────────────────────────
 
-function cartKey(kind, mgr) {
-  return mgr ? `${KEY.cart}_mgr_${mgr.loc}_${mgr.kind}_${mgr.to || ''}` : `${KEY.cart}_${kind}`;
+// 未送出的清單：門市依「店別＋類型＋人員」分開存，換人掃描不會蓋掉別人的
+function cartKey(kind, mgr, staff, store = curStore()) {
+  return mgr ? `${KEY.cart}_mgr_${mgr.loc}_${mgr.kind}_${mgr.to || ''}` : `${KEY.cart}_${store}_${kind}_${staff}`;
 }
 
 function saveCart() {
   const sc = S.scan;
   if (!sc) return;
-  const k = cartKey(sc.kind, sc.mgr);
+  const k = cartKey(sc.kind, sc.mgr, sc.staff, sc.store);
   if (sc.lines.length) save(k, { batchId: sc.batchId, lines: sc.lines, staff: sc.staff, last: sc.last });
   else save(k, null);
 }
@@ -451,10 +492,11 @@ ENTER.scan = opts => {
   const kind = mgr ? mgr.kind : (opts.arg === '取用' ? '取用' : (opts.arg === '入庫' ? '入庫' : S.scan?.kind || '入庫'));
   if (!mgr && !S.staff) { show('home', { push: false }); return; }
   const who = mgr ? { code: S.admin.code, name: S.admin.name } : S.staff;
-  const saved = load(cartKey(kind, mgr));
+  const saved = load(cartKey(kind, mgr, who.code));
   S.scan = {
     kind,
     mgr,
+    store: curStore(),
     staff: who.code,
     batchId: newBatchId(),
     lines: [],
@@ -464,12 +506,8 @@ ENTER.scan = opts => {
     cooldownUntil: 0
   };
   if (saved && saved.lines?.length) {
-    if (saved.staff === who.code) {
-      Object.assign(S.scan, { batchId: saved.batchId, lines: saved.lines, last: saved.last });
-      toast(`已恢復上次未送出的 ${saved.lines.length} 件`);
-    } else {
-      save(cartKey(kind, mgr), null);
-    }
+    Object.assign(S.scan, { batchId: saved.batchId, lines: saved.lines, last: saved.last });
+    toast(`已恢復上次未送出的 ${saved.lines.length} 件`);
   }
   const plus = kind === '入庫' || kind === '進貨';
   $('#scanHead').className = 'viewhead scanhead ' + (plus ? 'in' : 'out');
@@ -689,7 +727,7 @@ $('#scanSubmit').addEventListener('click', async () => {
       : await api('submit', { staff: sc.staff, kind: sc.kind, batchId: sc.batchId, lines });
     sc.lines = [];
     sc.last = null;
-    save(cartKey(sc.kind, sc.mgr), null);
+    save(cartKey(sc.kind, sc.mgr, sc.staff, sc.store), null);
     SND.done();
     const type = sc.mgr ? (r.records[0]?.type === '期初' ? '期初' : sc.kind) : (r.type || sc.kind);
     $('#doneTitle').textContent = `${type}完成，共 ${total} 件` + (r.duplicate ? '（先前已送出）' : '');
