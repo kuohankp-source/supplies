@@ -1,6 +1,6 @@
 // Service worker：讓 App 可安裝、開啟更快。
 // 每次修改前端檔案都要把 CACHE_VERSION 加 1，已安裝的裝置才會拿到新版。
-const CACHE_VERSION = 'supplies-v11';
+const CACHE_VERSION = 'supplies-v12';
 const SHELL = ['./', 'index.html', 'style.css', 'app.js', 'config.js', 'manifest.webmanifest', 'icons/icon-192.png'];
 
 self.addEventListener('install', e => {

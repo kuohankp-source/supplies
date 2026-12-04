@@ -4,7 +4,9 @@
 const CFG = window.SUPPLIES_CONFIG || {};
 const IS_LOCAL = /^(localhost|127\.0\.0\.1|\[::1\])$/.test(location.hostname);
 const LABELTEST = new URLSearchParams(location.search).has('labeltest');   // 試印模式：只開列印條碼，不連後台
-const MOCK = !LABELTEST && (new URLSearchParams(location.search).has('mock') || (!CFG.apiUrl && IS_LOCAL));
+const TEST = !LABELTEST && new URLSearchParams(location.search).has('test');   // 測試環境：網址加 ?test，連測試後台
+const API_URL = TEST ? CFG.testApiUrl : CFG.apiUrl;
+const MOCK = !LABELTEST && (new URLSearchParams(location.search).has('mock') || (!API_URL && IS_LOCAL));
 
 const LIB = {
   zxing: 'https://cdn.jsdelivr.net/npm/@zxing/library@0.23.0/umd/index.min.js',
@@ -41,10 +43,14 @@ const $ = (s, el = document) => el.querySelector(s);
 const $$ = (s, el = document) => Array.from(el.querySelectorAll(s));
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 
+// 測試環境的資料另外存（supt_ 開頭），和正式版互不干擾
+function sk(k) { return TEST ? k.replace(/^sup_/, 'supt_') : k; }
 function load(k, def = null) {
+  k = sk(k);
   try { const v = localStorage.getItem(k); return v ? JSON.parse(v) : def; } catch (e) { return def; }
 }
 function save(k, v) {
+  k = sk(k);
   if (v === null || v === undefined) localStorage.removeItem(k);
   else localStorage.setItem(k, JSON.stringify(v));
 }
@@ -221,7 +227,7 @@ async function api(action, payload = {}, opt = {}) {
       res = g.call(body);
       localStorage.setItem('mock_ss', JSON.stringify(g.ss.toJSON()));
     } else {
-      const r = await fetch(CFG.apiUrl, {
+      const r = await fetch(API_URL, {
         method: 'POST',
         headers: { 'Content-Type': 'text/plain;charset=utf-8' },
         body: JSON.stringify(body),
@@ -380,7 +386,7 @@ setInterval(checkStaffIdle, 60 * 1000);
 
 // 各人員未送出的入庫／取用（存在這台裝置，關掉網頁也不會不見）
 function pendingCarts() {
-  const pre = `${KEY.cart}_${curStore()}_`;
+  const pre = sk(`${KEY.cart}_${curStore()}_`);
   const out = [];
   for (let i = 0; i < localStorage.length; i++) {
     const k = localStorage.key(i);
@@ -1570,9 +1576,28 @@ async function initLabelTest() {
   window.addEventListener('popstate', () => show('labels', { push: false }));
 }
 
+// 正式版上線前，這台裝置存的都是測試後台的綁定與資料：搬到測試環境（?test）底下
+function migrateToProd() {
+  if (MOCK || TEST || localStorage.getItem('sup_env')) return;
+  const keep = ['sup_printer', 'sup_cam_on'];
+  const keys = [];
+  for (let i = 0; i < localStorage.length; i++) {
+    const k = localStorage.key(i);
+    if (k.startsWith('sup_')) keys.push(k);
+  }
+  keys.forEach(k => {
+    const t = k.replace(/^sup_/, 'supt_');
+    if (localStorage.getItem(t) === null) localStorage.setItem(t, localStorage.getItem(k));
+    if (!keep.includes(k)) localStorage.removeItem(k);
+  });
+  localStorage.setItem('sup_env', 'prod');
+}
+
 async function init() {
   if (LABELTEST) return initLabelTest();
-  $('#mockBanner').hidden = !MOCK;
+  migrateToProd();
+  if (TEST && !MOCK) $('#mockBanner').textContent = '測試環境：資料寫入測試後台，不影響正式資料';
+  $('#mockBanner').hidden = !MOCK && !TEST;
   S.device = load(KEY.device);
   S.data = load(KEY.data);
   S.opening = S.data?.opening || {};
