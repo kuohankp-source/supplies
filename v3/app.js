@@ -654,9 +654,23 @@ function renderScanCard() {
       <div class="nm">${esc(c.item.name)}</div>
       <div class="cd">${esc(c.item.code)}・${esc(c.item.category)}　已加入 1 件</div>
       ${c.dupe ? '<div class="msg">⚠ 連續掃到相同品項，請確認</div>' : ''}
-      ${S.scan.state === 'confirm' ? '<button class="btn block" id="scanNext">下一筆</button>' : ''}
+      ${S.scan.state === 'confirm' ? `<div class="row" style="margin-top:10px">
+        <button class="btn ghost grow" id="scanUndo" style="margin-top:0">取消這一筆</button>
+        <button class="btn grow" id="scanNext" style="margin-top:0">下一筆</button></div>` : ''}
     </div>`;
   $('#scanNext')?.addEventListener('click', nextScan);
+  $('#scanUndo')?.addEventListener('click', undoScan);
+}
+
+// 剛掃到的這一筆不要（掃錯、重複掃到）：從清單拿掉，回到掃描
+function undoScan() {
+  const sc = S.scan;
+  const removed = sc.lines.pop();
+  sc.last = sc.lines.length ? sc.lines[sc.lines.length - 1].code : null;
+  saveCart();
+  renderScanList();
+  nextScan();
+  if (removed) toast(`已取消：${itemName(removed.code)}`);
 }
 
 function nextScan() {
@@ -848,13 +862,43 @@ $('#doneAgain').addEventListener('click', () => show('scan', S.lastMgr ? { mgr: 
 // 鏡頭
 const cam = { stream: null, detect: null, timer: null, running: false };
 
+// 只辨識畫面上「方框」範圍內的條碼：把方框換算成影像座標（影片是 object-fit: cover，會被裁切），裁下來再辨識。
+// 不然原生 BarcodeDetector 會掃整個畫面，鏡頭裡有好幾張標籤時可能讀到方框外的那一張。
+const crop = { c: document.createElement('canvas') };
+crop.ctx = crop.c.getContext('2d', { willReadFrequently: true });
+function aimCanvas(v) {
+  const vw = v.videoWidth, vh = v.videoHeight;
+  if (!vw) return null;
+  const vr = v.getBoundingClientRect();
+  const ar = $('#camAim').getBoundingClientRect();
+  const scale = Math.max(vr.width / vw, vr.height / vh);
+  const offX = (vr.width - vw * scale) / 2, offY = (vr.height - vh * scale) / 2;
+  // 方框左右各放寬 5%、上下各放寬 25%，對不太準也讀得到，但不會讀到上下相鄰的標籤
+  const padX = ar.width * 0.05, padY = ar.height * 0.25;
+  let x = (ar.left - padX - vr.left - offX) / scale;
+  let y = (ar.top - padY - vr.top - offY) / scale;
+  let w = (ar.width + padX * 2) / scale;
+  let h = (ar.height + padY * 2) / scale;
+  x = Math.max(0, x); y = Math.max(0, y);
+  w = Math.min(vw - x, w); h = Math.min(vh - y, h);
+  if (w < 10 || h < 10) return null;
+  crop.c.width = Math.round(w); crop.c.height = Math.round(h);
+  crop.ctx.drawImage(v, x, y, w, h, 0, 0, crop.c.width, crop.c.height);
+  return crop.c;
+}
+
 async function getDetector() {
   if ('BarcodeDetector' in window) {
     try {
       const formats = await window.BarcodeDetector.getSupportedFormats();
       if (formats.includes('code_128')) {
         const d = new window.BarcodeDetector({ formats: ['code_128'] });
-        return async v => { const r = await d.detect(v); return r[0]?.rawValue || null; };
+        return async v => {
+          const c = aimCanvas(v);
+          if (!c) return null;
+          const r = await d.detect(c);
+          return r[0]?.rawValue || null;
+        };
       }
     } catch (e) { /* 改用 ZXing */ }
   }
@@ -865,14 +909,9 @@ async function getDetector() {
   hints.set(Z.DecodeHintType.TRY_HARDER, true);
   const reader = new Z.MultiFormatReader();
   reader.setHints(hints);
-  const c = document.createElement('canvas');
-  const ctx = c.getContext('2d', { willReadFrequently: true });
   return async v => {
-    const w = v.videoWidth, h = v.videoHeight;
-    if (!w) return null;
-    const ch = Math.round(h * 0.5);
-    c.width = w; c.height = ch;
-    ctx.drawImage(v, 0, (h - ch) / 2, w, ch, 0, 0, w, ch);
+    const c = aimCanvas(v);
+    if (!c) return null;
     try {
       const lum = new Z.HTMLCanvasElementLuminanceSource(c);
       return reader.decode(new Z.BinaryBitmap(new Z.HybridBinarizer(lum))).getText();
