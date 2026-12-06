@@ -1108,12 +1108,6 @@ function reconNotify(plan, loc, staff) {
   return `【回收桶核對】${storeName(loc)}　核對人：${staffName(staff)}\n` + lines.join('\n');
 }
 
-// 通知 GAS 立刻發送 Discord（不等回應；漏掉的由 GAS 每 15 分鐘補送）
-function pingNotify() {
-  if (!CFG.notifyUrl || EMU) return;
-  fetch(CFG.notifyUrl, { method: 'POST', mode: 'no-cors', body: 'ping' }).catch(() => {});
-}
-
 $('#rcSubmit').addEventListener('click', async () => {
   const sc = S.scan;
   const choices = {};
@@ -1135,7 +1129,6 @@ $('#rcSubmit').addEventListener('click', async () => {
   const done = busy('寫入中…');
   try {
     const r = await FB.ops.reconcile({ uid: uid(), device: S.device, batchId: sc.batchId, loc: sc.store, staff: sc.staff, plan });
-    if (plan.notify && !r.dup) pingNotify();
     sc.lines = [];
     sc.last = null;
     save(cartKey(sc.kind, null, sc.staff, sc.store), null);
