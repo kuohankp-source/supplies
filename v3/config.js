@@ -7,5 +7,7 @@ window.SUPPLIES_CONFIG = {
     authDomain: 'supplies-test-eb3312.firebaseapp.com',
     projectId: 'supplies-test-eb3312',
     appId: '1:547675388608:web:c461a5ae58e6e33b61cb25'
-  }
+  },
+  // GAS Web App：送出通報後呼叫它立刻發 Discord（網址公開沒關係，webhook 只在 GAS 裡）
+  notifyUrl: 'https://script.google.com/macros/s/AKfycbwnw-AUxgERiWLSLRXUa8olE765JBIUFtn1MJ2jtOCpCSbzwZGY6A4sF6jAO4y0ODanfg/exec'
 };

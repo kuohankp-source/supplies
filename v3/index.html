@@ -48,6 +48,7 @@
           <button class="big in" data-go="scan:入庫" data-needstaff>入庫<small id="inSub">對出貨單入庫</small></button>
           <button class="big out" data-go="scan:取用" data-needstaff>取用<small>拆開夾鏈袋</small></button>
           <button class="big rec" data-go="records" data-needstaff>記錄</button>
+          <button class="big chk" data-go="scan:核對" data-needstaff id="btnRecycle">回收桶核對<small>收班前掃一遍</small></button>
           <button class="big count" id="btnCount" hidden data-needstaff>盤點</button>
         </div>
       </div>
@@ -56,7 +57,7 @@
         <button class="btn block" data-go="adminLogin">管理登入</button>
       </div>
       <div class="homefoot">
-        <button class="link" id="btnRecycle">回收桶核對</button>
+
         <button class="link small" id="btnAdminEntry">管理登入</button>
       </div>
     </section>
@@ -95,6 +96,20 @@
       <div class="totalbar">
         <div class="t">共 <b id="scanTotal">0</b> 件</div>
         <button class="btn" id="scanSubmit" disabled>送出</button>
+      </div>
+    </section>
+
+    <!-- 回收桶核對結果 -->
+    <section data-view="recon" hidden>
+      <div class="viewhead">
+        <button class="back" data-back>← 繼續掃</button>
+        <h2>核對結果</h2>
+        <span class="muted small" id="rcStaff"></span>
+      </div>
+      <div id="rcBody"></div>
+      <div class="totalbar">
+        <div class="t small" id="rcHint"></div>
+        <button class="btn" id="rcSubmit">完成核對</button>
       </div>
     </section>
 
@@ -162,6 +177,8 @@
         <button data-go="history"><span class="ic">🔎</span>紀錄查詢</button>
         <button data-go="opening"><span class="ic">🚩</span>期初模式</button>
         <button data-go="labels"><span class="ic">🏷️</span>列印條碼</button>
+        <button data-go="anomaly"><span class="ic">⚠️</span>異常統計</button>
+        <button data-go="usage"><span class="ic">📈</span>用量分析</button>
       </div>
     </section>
 
@@ -211,6 +228,39 @@
       </div>
       <div id="hSummary" class="muted small" style="margin-bottom:8px"></div>
       <div class="card" id="hList"></div>
+    </section>
+
+    <!-- 異常統計 -->
+    <section data-view="anomaly" hidden>
+      <div class="viewhead">
+        <button class="back" data-go="admin">← 管理</button>
+        <h2>異常統計</h2>
+      </div>
+      <div class="card">
+        <div class="row">
+          <label class="field grow"><span>月份</span><input type="month" id="anMonth"></label>
+          <button class="btn" id="anLoad" style="align-self:flex-end;margin-bottom:12px">查詢</button>
+        </div>
+        <p class="muted small" style="margin:0">補登：回收桶核對時發現有標籤沒掃。沖銷：送錯、多掃。袋子不見：核對時取用紀錄找不到標籤。未核對天數：當天的取用到隔天凌晨還沒核對。</p>
+      </div>
+      <div id="anBody"></div>
+    </section>
+
+    <!-- 用量分析 -->
+    <section data-view="usage" hidden>
+      <div class="viewhead">
+        <button class="back" data-go="admin">← 管理</button>
+        <h2>用量分析</h2>
+      </div>
+      <div class="card">
+        <div class="seg" id="usLoc"></div>
+        <div class="row wrap">
+          <select id="usCat" class="grow" style="width:auto"></select>
+          <label class="row small"><input type="checkbox" id="usNonzero" checked> 只看有用量</label>
+        </div>
+        <p class="muted small" style="margin:8px 0 0">用量＝取用＋補登（扣掉沖銷），每天凌晨由系統統計，所以不含今天。最近 6 個月。</p>
+      </div>
+      <div class="card" style="padding:6px 10px"><div class="ovwrap"><table class="ov" id="usTable"></table></div></div>
     </section>
 
     <!-- 期初模式 -->

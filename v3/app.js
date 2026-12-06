@@ -6,7 +6,7 @@ import {
   getAuth, signInAnonymously, signInWithEmailAndPassword, signOut, connectAuthEmulator
 } from 'https://www.gstatic.com/firebasejs/13.4.0/firebase-auth.js';
 import * as F from 'https://www.gstatic.com/firebasejs/13.4.0/firebase-firestore.js';
-import { makeOps } from './ops.js';
+import { makeOps, matchTags, buildPlan } from './ops.js';
 
 const CFG = window.SUPPLIES_CONFIG || {};
 const IS_LOCAL = /^(localhost|127\.0\.0\.1|\[::1\])$/.test(location.hostname);
@@ -340,7 +340,7 @@ window.addEventListener('offline', renderNet);
 
 // ───────────────────────── 畫面切換 ─────────────────────────
 
-const ADMIN_VIEWS = ['admin', 'overview', 'history', 'opening', 'labels'];
+const ADMIN_VIEWS = ['admin', 'overview', 'history', 'opening', 'labels', 'anomaly', 'usage'];
 const isAdminView = v => ADMIN_VIEWS.includes(v);
 const ENTER = {};
 const LEAVE = {};
@@ -552,7 +552,6 @@ $('#homePick').addEventListener('click', e => {
   renderHome();
   renderTopbar();
 });
-$('#btnRecycle').addEventListener('click', () => toast('回收桶核對會在第二階段開放'));
 
 // ───────────────────────── 入庫／取用／進貨 ─────────────────────────
 
@@ -595,7 +594,7 @@ ENTER.scan = opts => {
   // 管理者模式：opts.mgr = { loc, kind: '進貨' }
   const mgr = opts.mgr || (opts.arg ? null : S.scan?.mgr) || null;
   if (mgr && !S.admin) { show('adminLogin', { push: false }); return; }
-  const kind = mgr ? mgr.kind : (opts.arg === '取用' ? '取用' : (opts.arg === '入庫' ? '入庫' : S.scan?.kind || '取用'));
+  const kind = mgr ? mgr.kind : (['取用', '入庫', '核對'].includes(opts.arg) ? opts.arg : S.scan?.kind || '取用');
   if (!mgr && !S.staff) { show('home', { push: false }); return; }
   const who = mgr ? { code: S.admin.staff, name: S.admin.name } : S.staff;
   const saved = load(cartKey(kind, mgr, who.code));
@@ -616,13 +615,16 @@ ENTER.scan = opts => {
     toast(`已恢復上次未送出的 ${saved.lines.length} 件`);
   }
   const plus = kind !== '取用';
-  $('#scanHead').className = 'viewhead scanhead ' + (plus ? 'in' : 'out');
-  $('#scanTitle').textContent = mgr ? mgrTitle(mgr) : kind;
+  const tone = kind === '核對' ? 'chk' : (plus ? 'in' : 'out');
+  $('#scanHead').className = 'viewhead scanhead ' + tone;
+  $('#scanTitle').textContent = mgr ? mgrTitle(mgr) : (kind === '核對' ? '回收桶核對' : kind);
   $('#scanStaff').textContent = who.name;
   const type = scanType(S.scan);
   $('#scanOpening').innerHTML = type === '期初' ? '<div class="banner warn">期初模式：這批會記為「期初」</div>'
-    : (kind === '取用' ? '<div class="banner info">標籤請放進回收桶</div>' : '');
-  $('#scanSubmit').className = 'btn ' + (plus ? 'in' : 'out');
+    : kind === '取用' ? '<div class="banner info">標籤請放進回收桶</div>'
+    : kind === '核對' ? '<div class="banner info">把回收桶裡的標籤<b>全部</b>掃一遍，再按「比對」。桶子是空的也可以直接按「比對」。</div>' : '';
+  $('#scanSubmit').className = 'btn ' + tone;
+  $('#scanSubmit').textContent = kind === '核對' ? '比對' : '送出';
   $('#scanPick').hidden = !mgr;
   $('#scanListTitle').textContent = mgr ? '已加入' : '已掃描';
   if (mgr) {
@@ -704,7 +706,7 @@ function renderScanList() {
       </li>`).join('');
   }
   $('#scanTotal').textContent = S.scan.lines.length;
-  $('#scanSubmit').disabled = !S.scan.lines.length;
+  $('#scanSubmit').disabled = !S.scan.lines.length && S.scan.kind !== '核對';
   if (S.scan.mgr) renderPick();
 }
 
@@ -819,6 +821,7 @@ document.addEventListener('keydown', e => {
 
 $('#scanSubmit').addEventListener('click', async () => {
   const sc = S.scan;
+  if (sc.kind === '核對') { startRecon(); return; }
   if (!sc.lines.length) return;
   const type = scanType(sc);
   if (!type) return toast('期初模式已關閉；門市入庫要對出貨單（第三階段開放）', 'err');
@@ -847,6 +850,7 @@ $('#scanSubmit').addEventListener('click', async () => {
       (type === '取用' ? '<li class="muted">標籤請放進回收桶</li>' : '');
     S.lastKind = sc.kind;
     S.lastMgr = sc.mgr;
+    $('#doneAgain').hidden = false;
     $('#doneHome').dataset.go = sc.mgr ? 'admin' : 'home';
     $('#doneHome').textContent = sc.mgr ? '回管理' : '回首頁';
     show('done', { push: false });
@@ -974,6 +978,184 @@ $('#camStart').addEventListener('click', startCamera);
 document.addEventListener('visibilitychange', () => {
   if (document.hidden) { if (cam.running) { stopCamera(); cam.resume = true; } }
   else if (cam.resume && S.view === 'scan') { cam.resume = false; startCamera(); }
+});
+
+// ───────────────────────── 回收桶核對 ─────────────────────────
+// 收班前把桶內標籤全部掃一遍 →「比對」→ 這家店所有未核對的取用（不限今天）依品項配對 → 處理差異 →「完成核對」
+
+const RC = { match: null, tags: {}, unit: {}, cands: [], resp: null };
+
+async function startRecon() {
+  const sc = S.scan;
+  const done = busy('比對中…');
+  try {
+    const loc = sc.store;
+    const qs = await F.getDocs(F.query(F.collection(FB.db, 'records'),
+      F.where('loc', '==', loc), F.where('check', '==', '未核對')));
+    const recs = qs.docs.map(d => {
+      const x = d.data({ serverTimestamps: 'estimate' });
+      return { id: d.id, code: x.code, qty: x.qty, at: x.at?.toMillis ? x.at.toMillis() : Date.now(), staff: x.staff, reversed: !!x.reversedBy, type: x.type };
+    }).filter(r => r.type === '取用');
+    const tags = {};
+    sc.lines.forEach(l => { tags[l.code] = (tags[l.code] || 0) + 1; });
+    RC.tags = tags;
+    RC.match = matchTags(recs, tags);
+    RC.unit = {};
+    RC.cands = Object.keys(RC.match.extra).length ? await respCandidates(loc) : [];
+    RC.resp = RC.cands.length === 1 ? RC.cands[0] : null;
+    show('recon');
+  } catch (e) {
+    toast(fbErr(e).message, 'err');
+  } finally { done(); }
+}
+
+// 補登的責任人：上一次核對完成之後，在這家店送出過任何紀錄的人員
+async function respCandidates(loc) {
+  const last = await F.getDocs(F.query(F.collection(FB.db, 'reconciliations'),
+    F.where('loc', '==', loc), F.orderBy('at', 'desc'), F.limit(1)));
+  const since = last.docs[0]?.data().at || F.Timestamp.fromMillis(Date.now() - 7 * 86400000);
+  const qs = await F.getDocs(F.query(F.collection(FB.db, 'records'),
+    F.where('loc', '==', loc), F.where('at', '>', since), F.orderBy('at', 'desc'), F.limit(300)));
+  const set = new Set();
+  qs.docs.forEach(d => { const st = d.data().staff; if (st) set.add(st); });
+  return [...set];
+}
+
+function rcMissRows() { return RC.match.rows.filter(r => r.missing); }
+function rcPending() {
+  let n = 0;
+  rcMissRows().forEach(r => { for (let u = 0; u < r.missing; u++) if (!RC.unit[r.id + '|' + u]) n++; });
+  return n;
+}
+
+ENTER.recon = () => {
+  if (!RC.match || !S.scan) { show('home', { push: false }); return; }
+  renderRecon();
+};
+
+function renderRecon() {
+  const m = RC.match;
+  $('#rcStaff').textContent = '核對人：' + staffName(S.scan.staff);
+  const matched = {};
+  m.rows.forEach(r => { if (r.matched) matched[r.code] = (matched[r.code] || 0) + r.matched; });
+  const extraKeys = Object.keys(m.extra);
+  const miss = rcMissRows();
+  const row = (name, code, n, extra = '') =>
+    `<div class="rcrow"><div class="nm"><b>${esc(name)}</b><small>${esc(code)}${extra}</small></div><div class="n">${n}</div></div>`;
+  let html = '';
+  if (!m.rows.length && !extraKeys.length && !m.reversed.length) {
+    html = '<div class="card center"><p>沒有未核對的取用，桶子裡也沒有標籤。</p><p class="muted small">按「完成核對」會留下一筆核對紀錄。</p></div>';
+  }
+  const mk = Object.keys(matched);
+  if (mk.length) {
+    html += `<div class="card rc ok"><h3>吻合 ${m.matchedTotal} 件</h3>` +
+      mk.map(c => row(itemName(c), c, matched[c])).join('') + '</div>';
+  }
+  if (m.reversed.length) {
+    html += `<div class="banner info">另有 ${m.reversed.length} 筆已沖銷的取用，不需要標籤，會直接標成已核對。</div>`;
+  }
+  if (extraKeys.length) {
+    const total = extraKeys.reduce((a, c) => a + m.extra[c], 0);
+    html += `<div class="card rc add"><h3>有袋沒掃 ${total} 件（會自動補登）</h3>` +
+      extraKeys.map(c => row(itemName(c), c, m.extra[c])).join('') +
+      '<div class="small" style="margin-top:10px"><b>責任人</b>（上次核對後在本店送出過紀錄的人）</div>' +
+      '<div class="chips resp">' +
+      (RC.cands.length
+        ? RC.cands.map(c => `<button class="chip ${RC.resp === c ? 'on' : ''}" data-resp="${esc(c)}">${esc(c)} ${esc(staffName(c))}</button>`).join('') +
+          (RC.cands.length > 1 ? `<button class="chip ${RC.resp ? '' : 'on'}" data-resp="">先不選（店長判斷）</button>` : '')
+        : '<span class="muted small">找不到可能的人，由店長判斷</span>') +
+      '</div></div>';
+  }
+  if (miss.length) {
+    const units = miss.reduce((a, r) => a + r.missing, 0);
+    html += `<div class="card rc miss"><h3>有掃沒袋 ${units} 件：請逐件選擇</h3>`;
+    miss.forEach(r => {
+      for (let u = 0; u < r.missing; u++) {
+        const k = r.id + '|' + u;
+        const v = RC.unit[k];
+        html += `<div class="rcrow"><div class="nm"><b>${esc(itemName(r.code))}</b><small>${esc(fmtTime(new Date(r.at)).slice(5))}・${esc(staffName(r.staff))} 取用</small></div>
+          <div class="pick2">
+            <button class="over ${v === 'over' ? 'on' : ''}" data-unit="${esc(k)}" data-v="over">多掃了</button>
+            <button class="lost ${v === 'lost' ? 'on' : ''}" data-unit="${esc(k)}" data-v="lost">袋子不見了</button>
+          </div></div>`;
+      }
+    });
+    html += '<p class="muted small" style="margin:8px 0 0">多掃了：當初掃了但其實沒拿，會沖銷那一件。袋子不見了：會通報店長、開差異案件。</p></div>';
+  }
+  $('#rcBody').innerHTML = html;
+  const p = rcPending();
+  $('#rcHint').textContent = p ? `還有 ${p} 件沒選` : '確認無誤後按完成';
+  $('#rcSubmit').disabled = p > 0;
+}
+
+$('#rcBody').addEventListener('click', e => {
+  const u = e.target.closest('[data-unit]');
+  if (u) { RC.unit[u.dataset.unit] = u.dataset.v; renderRecon(); return; }
+  const r = e.target.closest('[data-resp]');
+  if (r) { RC.resp = r.dataset.resp || null; renderRecon(); }
+});
+
+function reconNotify(plan, loc, staff) {
+  const lines = [];
+  if (plan.extra.length) {
+    lines.push('有袋沒掃（已補登）：' + plan.extra.map(e => `${itemName(e.code)}×${e.qty}`).join('、') +
+      '　責任人：' + (plan.resp ? staffName(plan.resp) : '待指定（' + (plan.respCands.map(staffName).join('、') || '無') + '）'));
+  }
+  if (plan.cases.length) {
+    lines.push('袋子不見了：' + plan.cases.map(c => `${itemName(c.code)}×${c.qty}（${staffName(c.staff)} 取用）`).join('、'));
+  }
+  if (!lines.length) return null;
+  return `【回收桶核對】${storeName(loc)}　核對人：${staffName(staff)}\n` + lines.join('\n');
+}
+
+// 通知 GAS 立刻發送 Discord（不等回應；漏掉的由 GAS 每 15 分鐘補送）
+function pingNotify() {
+  if (!CFG.notifyUrl || EMU) return;
+  fetch(CFG.notifyUrl, { method: 'POST', mode: 'no-cors', body: 'ping' }).catch(() => {});
+}
+
+$('#rcSubmit').addEventListener('click', async () => {
+  const sc = S.scan;
+  const choices = {};
+  rcMissRows().forEach(r => {
+    let over = 0, lost = 0;
+    for (let u = 0; u < r.missing; u++) {
+      const v = RC.unit[r.id + '|' + u];
+      if (v === 'over') over++; else if (v === 'lost') lost++;
+    }
+    choices[r.id] = { over, lost };
+  });
+  let plan;
+  try { plan = buildPlan(RC.match, RC.tags, choices, RC.resp, RC.cands); } catch (e) { return toast(e.message, 'err'); }
+  plan.notify = reconNotify(plan, sc.store, sc.staff);
+  const s = plan.summary;
+  const ok = await confirmBox(`完成核對？\n\n吻合 ${s.matched} 件` +
+    (s.added ? `\n補登 ${s.added} 件` : '') + (s.over ? `\n多掃沖銷 ${s.over} 件` : '') + (s.lost ? `\n袋子不見 ${s.lost} 件（會通報店長）` : ''), '完成核對');
+  if (!ok) return;
+  const done = busy('寫入中…');
+  try {
+    const r = await FB.ops.reconcile({ uid: uid(), device: S.device, batchId: sc.batchId, loc: sc.store, staff: sc.staff, plan });
+    if (plan.notify && !r.dup) pingNotify();
+    sc.lines = [];
+    sc.last = null;
+    save(cartKey(sc.kind, null, sc.staff, sc.store), null);
+    RC.match = null;
+    SND.done();
+    $('#doneTitle').textContent = '核對完成' + (r.dup ? '（先前已送出）' : '');
+    $('#doneList').innerHTML = [
+      ['吻合', s.matched], ['補登', s.added], ['多掃沖銷', s.over], ['袋子不見', s.lost]
+    ].filter(([, n]) => n).map(([t, n]) => `<li><div class="q">${n}</div><div class="nm"><b>${t}</b></div></li>`).join('') +
+      '<li><div class="nm"><b style="font-size:22px;color:#0f766e">請把標籤倒進循環箱</b></div></li>';
+    $('#doneAgain').hidden = true;
+    $('#doneHome').dataset.go = 'home';
+    $('#doneHome').textContent = '回首頁';
+    show('done', { push: false });
+    history.replaceState({ view: 'home' }, '', '');
+  } catch (e) {
+    if (e.code === 'changed') { toast(e.message, 'err'); RC.match = null; history.back(); return; }
+    const er = fbErr(e);
+    toast(er.code === 'network' ? '寫入失敗，請再按一次「完成核對」' : er.message, 'err');
+  } finally { done(); }
 });
 
 // ───────────────────────── 記錄 ─────────────────────────
@@ -1320,6 +1502,181 @@ $('#hList').addEventListener('click', e => {
   const b = e.target.closest('[data-rev]');
   if (b) doReverse(b.dataset.rev, HS.records, searchHistory);
 });
+
+// 異常統計：每位責任人的補登、沖銷、袋子不見、未核對天數（依月份）
+const AN = { recs: [], cases: [], stats: {} };
+
+function monthRange(ym) {
+  const [y, m] = ym.split('-').map(Number);
+  return [new Date(y, m - 1, 1), new Date(y, m, 1)];
+}
+
+ENTER.anomaly = () => {
+  if (!$('#anMonth').value) $('#anMonth').value = todayStr().slice(0, 7);
+  loadAnomaly();
+};
+$('#anLoad').addEventListener('click', loadAnomaly);
+
+async function loadAnomaly() {
+  const ym = $('#anMonth').value;
+  if (!ym) return;
+  const [from, to] = monthRange(ym);
+  const tf = F.Timestamp.fromDate(from), tt = F.Timestamp.fromDate(to);
+  const done = busy('統計中…');
+  try {
+    const [rq, cq, st] = await Promise.all([
+      F.getDocs(F.query(F.collection(FB.db, 'records'), F.where('type', 'in', ['補登', '沖銷']), F.where('at', '>=', tf), F.where('at', '<', tt))),
+      F.getDocs(F.query(F.collection(FB.db, 'cases'), F.where('at', '>=', tf), F.where('at', '<', tt))),
+      F.getDoc(dref('stats', ym.replace('-', '')))
+    ]);
+    AN.recs = rq.docs.map(d => Object.assign(recFrom(d), { respCands: d.data().respCands || [] }));
+    AN.cases = cq.docs.map(d => { const x = d.data({ serverTimestamps: 'estimate' }); return { id: d.id, ...x, at: x.at?.toDate ? x.at.toDate() : new Date() }; });
+    AN.stats = st.data() || {};
+    touchAdmin();
+    renderAnomaly();
+  } catch (e) {
+    toast(fbErr(e).message, 'err');
+  } finally { done(); }
+}
+
+function renderAnomaly() {
+  const P = {};
+  const get = p => (P[p] = P[p] || { addN: 0, addQ: 0, rev: 0, lost: 0, days: 0 });
+  AN.recs.forEach(x => {
+    if (x.type === '補登' && x.resp) { get(x.resp).addN++; get(x.resp).addQ += -x.qty; }
+    if (x.type === '沖銷') get(x.resp || x.staff).rev++;
+  });
+  AN.cases.forEach(c => { if (c.source === '袋子不見' && c.refStaff) get(c.refStaff).lost++; });
+  Object.entries(AN.stats.unchecked || {}).forEach(([p, n]) => { get(p).days = n; });
+  const order = (S.data?.staff || []).map(s => s.code);
+  const idx = p => { const i = order.indexOf(p); return i < 0 ? 999 : i; };
+  const people = Object.keys(P).sort((a, b) => idx(a) - idx(b));
+  let html = '<div class="card"><h3>依責任人</h3>';
+  html += people.length
+    ? '<table class="ov antbl"><thead><tr><th style="text-align:left">人員</th><th>補登<br>次／件</th><th>沖銷<br>次</th><th>袋子<br>不見</th><th>未核對<br>天數</th></tr></thead><tbody>' +
+      people.map(p => { const v = P[p]; return `<tr><td class="nm">${esc(staffName(p))}<small>${esc(p)}</small></td><td>${v.addN ? `${v.addN}／${v.addQ}` : '·'}</td><td>${v.rev || '·'}</td><td>${v.lost || '·'}</td><td>${v.days || '·'}</td></tr>`; }).join('') +
+      '</tbody></table>'
+    : '<div class="empty">這個月沒有異常</div>';
+  html += '<p class="muted small">沖銷算在原紀錄的人員（回收桶核對的「多掃了」算在當初取用的人）。未核對天數每天凌晨統計，不含今天。</p></div>';
+
+  // 待指定責任人的補登
+  const pend = AN.recs.filter(x => x.type === '補登' && !x.resp);
+  if (pend.length) {
+    html += '<div class="card"><h3>補登待指定責任人</h3>' + pend.map(x => `
+      <div class="rcrow" style="display:flex;gap:8px;align-items:center;padding:8px 0;border-bottom:1px solid var(--line)">
+        <div class="grow"><b>${esc(itemName(x.code))} ×${-x.qty}</b><div class="muted small">${esc(storeName(x.store))}・${esc(x.time.slice(5))}・核對人 ${esc(staffName(x.staff))}</div></div>
+        <select data-assign="${esc(x.id)}" style="width:auto">
+          <option value="">選擇…</option>
+          ${(x.respCands.length ? x.respCands : (S.data?.staff || []).filter(s => s.active).map(s => s.code))
+            .map(c => `<option value="${esc(c)}">${esc(c)} ${esc(staffName(c))}</option>`).join('')}
+        </select>
+      </div>`).join('') + '</div>';
+  }
+
+  // 各店未核對的日子
+  const su = AN.stats.storeUnchecked || {};
+  const sl = Object.keys(su).filter(l => su[l]?.length);
+  if (sl.length) {
+    html += '<div class="card"><h3>沒有完成回收桶核對的日子</h3>' +
+      sl.map(l => `<div><b>${esc(storeName(l))}</b> ${su[l].length} 天：<span class="muted small">${su[l].map(d => String(d).slice(4, 6) + '/' + String(d).slice(6)).join('、')}</span></div>`).join('') + '</div>';
+  }
+
+  // 袋子不見的案件
+  if (AN.cases.length) {
+    html += '<div class="card"><h3>差異案件（袋子不見）</h3>' + AN.cases.sort((a, b) => b.at - a.at).map(c =>
+      `<div class="small" style="padding:4px 0;border-bottom:1px solid var(--line)"><b>${esc(itemName(c.code))} ×${c.qty}</b>　${esc(storeName(c.loc))}・${esc(fmtTime(c.at).slice(5))}・${esc(staffName(c.refStaff))} 取用・<span class="tag">${esc(c.status)}</span></div>`).join('') +
+      '<p class="muted small">結案（沖銷／校正／遺失）在第三階段開放。</p></div>';
+  }
+  $('#anBody').innerHTML = html;
+}
+
+$('#anBody').addEventListener('change', async e => {
+  const sel = e.target.closest('[data-assign]');
+  if (!sel || !sel.value) return;
+  const id = sel.dataset.assign;
+  const done = busy('更新中…');
+  try {
+    await FB.ops.setResp(id, sel.value);
+    touchAdmin();
+    const x = AN.recs.find(r => r.id === id);
+    if (x) x.resp = sel.value;
+    toast(`已指定 ${staffName(sel.value)}`, 'ok');
+    renderAnomaly();
+  } catch (er) {
+    toast(fbErr(er).message, 'err');
+  } finally { done(); }
+});
+
+// 用量分析：每個品項、每家店、每月的用量（GAS 每天統計寫進 stats/{年月}）
+const US = { loc: 'D', months: [], data: {} };
+
+function lastMonths(n) {
+  const out = [];
+  const d = new Date();
+  d.setDate(1);
+  for (let i = 0; i < n; i++) {
+    out.unshift(`${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, '0')}`);
+    d.setMonth(d.getMonth() - 1);
+  }
+  return out;
+}
+
+ENTER.usage = async () => {
+  $('#usLoc').innerHTML = (S.data?.stores || []).concat([{ code: 'ALL', name: '三店合計' }])
+    .map(s => `<button data-usloc="${esc(s.code)}" class="${s.code === US.loc ? 'on' : ''}">${esc(s.name)}</button>`).join('');
+  const cats = sortedCategories(S.data?.items || []);
+  const sel = $('#usCat');
+  const cur = sel.value;
+  sel.innerHTML = '<option value="">全部類別</option>' + cats.map(c => `<option>${esc(c)}</option>`).join('');
+  sel.value = cur;
+  US.months = lastMonths(6);
+  const done = busy('讀取中…');
+  try {
+    const snaps = await Promise.all(US.months.map(m => F.getDoc(dref('stats', m))));
+    US.data = {};
+    snaps.forEach((s, i) => { US.data[US.months[i]] = s.data()?.usage || {}; });
+    touchAdmin();
+  } catch (e) {
+    toast(fbErr(e).message, 'err');
+  } finally { done(); }
+  renderUsage();
+};
+$('#usLoc').addEventListener('click', e => {
+  const b = e.target.closest('[data-usloc]');
+  if (!b) return;
+  US.loc = b.dataset.usloc;
+  $$('#usLoc button').forEach(x => x.classList.toggle('on', x === b));
+  renderUsage();
+});
+$('#usCat').addEventListener('change', renderUsage);
+$('#usNonzero').addEventListener('change', renderUsage);
+
+function renderUsage() {
+  const locs = US.loc === 'ALL' ? STORES : [US.loc];
+  const val = (m, code) => locs.reduce((a, l) => a + (US.data[m]?.[l]?.[code] || 0), 0);
+  const cat = $('#usCat').value;
+  const nz = $('#usNonzero').checked;
+  const items = (S.data?.items || []).filter(i => !cat || i.category === cat);
+  let html = '<thead><tr><th style="text-align:left">品項</th>' +
+    US.months.map(m => `<th>${Number(m.slice(4))}月</th>`).join('') + '<th>月平均</th></tr></thead><tbody>';
+  let shown = 0;
+  sortedCategories(items).forEach(c => {
+    const rows = [];
+    items.filter(i => i.category === c).forEach(i => {
+      const vs = US.months.map(m => val(m, i.code));
+      const sum = vs.reduce((a, b) => a + b, 0);
+      if (nz && !sum) return;
+      const avg = Math.round(sum / US.months.length * 10) / 10;
+      rows.push(`<tr><td class="nm">${esc(i.name)}<small>${esc(i.code)}</small></td>${vs.map(v => `<td>${v || '·'}</td>`).join('')}<td><b>${avg || '·'}</b></td></tr>`);
+    });
+    if (rows.length) {
+      html += `<tr><td class="cat" colspan="${US.months.length + 2}">${esc(c)}</td></tr>` + rows.join('');
+      shown += rows.length;
+    }
+  });
+  html += '</tbody>';
+  $('#usTable').innerHTML = shown ? html : '<tr><td class="empty">還沒有用量資料（每天凌晨統計前一天）</td></tr>';
+}
 
 // 期初模式（各地點）
 ENTER.opening = renderOpening;
