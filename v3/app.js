@@ -568,7 +568,7 @@ function renderHome() {
   $('#btnCount').hidden = !ct;
   if (ct) {
     const left = Object.keys(ct.pos).length - Object.keys(ct.done || {}).length;
-    $('#btnCount').innerHTML = `盤點<small>還有 ${left} 格未完成</small>`;
+    $('#btnCount').innerHTML = `盤點<small>還有 ${left} 個位置未完成</small>`;
   }
 }
 $('#btnCount').addEventListener('click', () => {
@@ -714,7 +714,7 @@ ENTER.scan = opts => {
     : kind === '盤點' ? `盤點：${storeName(cnt.loc)} ${cnt.pos}` : kind;
   $('#scanStaff').textContent = who.name;
   const type = scanType(S.scan);
-  $('#scanOpening').innerHTML = kind === '盤點' ? '<div class="banner info">把這一格裡<b>所有</b>標籤逐一掃描（夾鏈袋、外箱封條都算，不用拆開）。<br>沒掃到的品項會記為 0；不屬於這一格的也照掃，會標成「位置不符」。</div>'
+  $('#scanOpening').innerHTML = kind === '盤點' ? '<div class="banner info">把這個位置裡<b>所有</b>標籤逐一掃描。A01～A06 請打開大夾鏈袋，裡面每一袋備品都要掃（備品本身的小袋、外箱封條不用拆）。<br>沒掃到的品項會記為 0；不屬於這個位置的也照掃，會標成「位置不符」。</div>'
     : type === '期初' ? '<div class="banner warn">期初模式：這批會記為「期初」</div>'
     : kind === '取用' ? '<div class="banner info">請將掃描後的夾鏈袋放入暫存回收桶</div>'
     : kind === '收貨' ? `<div class="banner info">逐袋掃描收到的備品，掃到的會劃線。以實際收到的為準。${ship.note ? '<br>備註：' + esc(ship.note) : ''}</div>`
@@ -722,9 +722,9 @@ ENTER.scan = opts => {
     : kind === '出貨' ? '<div class="banner info">送出時會扣這裡的庫存，出貨單狀態為「在途」，收貨地點收貨後才入帳。</div>' : '';
   if (kind === '核對') renderCountStep();
   $('#scanSubmit').className = 'btn ' + tone;
-  $('#scanSubmit').textContent = kind === '核對' ? '掃描結束' : kind === '收貨' ? '收貨完成' : kind === '盤點' ? '這一格完成' : '送出';
+  $('#scanSubmit').textContent = kind === '核對' ? '掃描結束' : kind === '收貨' ? '收貨完成' : kind === '盤點' ? '這個位置完成' : '送出';
   $('#scanPick').hidden = !mgr;
-  $('#scanListTitle').textContent = mgr ? '已加入' : kind === '核對' ? '待確認清單' : kind === '收貨' ? '出貨單清單' : kind === '盤點' ? `這一格（${cnt.pos}）` : '已掃描';
+  $('#scanListTitle').textContent = mgr ? '已加入' : kind === '核對' ? '待確認清單' : kind === '收貨' ? '出貨單清單' : kind === '盤點' ? `這個位置（${cnt.pos}）` : '已掃描';
   if (mgr) {
     $('#pickHint').textContent = '選類別後按＋加入；也可以直接掃條碼。';
     const cats = sortedCategories(pickSource());
@@ -969,8 +969,8 @@ function renderCellList() {
       ${cnt[code] ? `<button class="iconbtn del" data-del="${esc(code)}" aria-label="刪掉一件">−</button>` : ''}
     </li>`;
   const extra = Object.keys(cnt).filter(c => !exp.includes(c)).sort();
-  $('#scanList').innerHTML = (exp.length ? exp.map(c => row(c, false)).join('') : '<li class="muted">這一格沒有設定品項，照實掃描即可</li>') +
-    (extra.length ? '<li class="chkhead">不屬於這一格（位置不符）</li>' + extra.map(c => row(c, true)).join('') : '');
+  $('#scanList').innerHTML = (exp.length ? exp.map(c => row(c, false)).join('') : '<li class="muted">這個位置沒有設定品項，照實掃描即可</li>') +
+    (extra.length ? '<li class="chkhead">不屬於這個位置（位置不符）</li>' + extra.map(c => row(c, true)).join('') : '');
   $('#scanTotalPre').textContent = '已掃';
   $('#scanTotalUnit').textContent = '件';
   $('#scanTotal').textContent = sc.lines.length;
@@ -2081,7 +2081,7 @@ function renderCtScope() {
     (zs.length ? '<div class="muted small" style="margin-top:4px">點盤點區可以多選；選「全部」就是整個地點。</div>' : '');
   const p = countPlan(CT.loc, CT.zones);
   const np = Object.keys(p.pos).length;
-  $('#ctPreview').textContent = np ? `共 ${np} 格、${p.n} 個品項：` + Object.values(p.pos).join('、') : '這個範圍沒有品項';
+  $('#ctPreview').textContent = np ? `共 ${np} 個位置、${p.n} 個品項：` + Object.values(p.pos).join('、') : '這個範圍沒有品項';
   $('#ctCreate').disabled = !np;
 }
 $('#ctScope').addEventListener('click', e => {
@@ -2101,7 +2101,7 @@ $('#ctCreate').addEventListener('click', async () => {
   if (!Object.keys(p.pos).length) return;
   const open = CT.list.filter(c => c.loc === loc && ['進行中', '待確認'].includes(c.status));
   const scope = CT.zones ? CT.zones.join('、') : '全部';
-  if (!await confirmBox(`在「${storeName(loc)}」發起盤點？\n範圍：${scope}\n共 ${Object.keys(p.pos).length} 格、${p.n} 個品項` +
+  if (!await confirmBox(`在「${storeName(loc)}」發起盤點？\n範圍：${scope}\n共 ${Object.keys(p.pos).length} 個位置、${p.n} 個品項` +
     (open.length ? `\n\n⚠ 這個地點已經有 ${open.length} 張盤點還沒結束` : ''), '建立')) return;
   const done = busy('建立中…');
   try {
@@ -2135,7 +2135,7 @@ function countCard(c) {
   return `<div class="card shcard" data-count="${esc(c.id)}">
     <span class="tag shst ${esc(c.status)}">${esc(c.status)}</span>
     <div class="route">${esc(storeName(c.loc))}・${esc(scopeText(c))}</div>
-    <div class="meta">${esc(fmtTime(c.at))} 發起・已完成 ${d}／${n} 格${c.status === '已確認' && c.adj ? `・校正 ${Object.keys(c.adj).length} 項` : ''}</div>
+    <div class="meta">${esc(fmtTime(c.at))} 發起・已完成 ${d}／${n} 個位置${c.status === '已確認' && c.adj ? `・校正 ${Object.keys(c.adj).length} 項` : ''}</div>
   </div>`;
 }
 function renderCounts() {
@@ -2195,7 +2195,7 @@ function renderCountDetail() {
   let html = `<div class="card">
     <span class="tag shst ${esc(c.status)}">${esc(c.status)}</span>
     <div class="route" style="font-weight:800">${esc(storeName(c.loc))}・${esc(scopeText(c))}</div>
-    <div class="meta muted small">${esc(fmtTime(c.at))} 發起・已完成 ${nDone}／${keys.length} 格</div>
+    <div class="meta muted small">${esc(fmtTime(c.at))} 發起・已完成 ${nDone}／${keys.length} 個位置</div>
     ${c.status === '進行中' ? '<p class="small" style="margin:8px 0 0">點一個還沒完成的位置開始盤點。盲盤：畫面不會顯示系統數量。</p>' : ''}
   </div><div class="card"><ul class="list">` + keys.map(k => {
     const d = c.done?.[k];
@@ -2217,7 +2217,7 @@ function countDiffHtml(c) {
   const moved = rows.filter(r => r.misplaced.length);
   const fa = list => list.map(f => `${esc(f.pos)} ${f.n}`).join('、');
   let h = `<div class="card"><h3 style="margin-top:0">${c.status === '已確認' ? '盤點結果（已校正）' : '差異（確認後寫入校正）'}</h3>
-    <p class="muted small" style="margin:0 0 8px">差異＝實盤 − 該格送出當下的系統數量。用差額校正，盤點期間的取用不會被蓋掉。</p>`;
+    <p class="muted small" style="margin:0 0 8px">差異＝實盤 − 該位置送出當下的系統數量。用差額校正，盤點期間的取用不會被蓋掉。</p>`;
   h += diff.length ? `<table class="ov"><thead><tr><th style="text-align:left">品項</th><th>系統</th><th>實盤</th><th>差異</th></tr></thead><tbody>` +
     diff.map(r => `<tr><td class="nm">${esc(itemName(r.code))}<small>${esc(r.code)}・${esc(r.home)}</small></td><td>${r.sys}</td><td>${r.counted}</td>
       <td class="${r.diff < 0 ? 'short' : ''}"><span class="qq">${r.diff > 0 ? '+' : ''}${r.diff}</span></td></tr>`).join('') + '</tbody></table>'
@@ -2241,7 +2241,7 @@ $('#cdBody').addEventListener('click', e => {
 });
 $('#cdCancel').addEventListener('click', async () => {
   const c = CT.cur;
-  if (!await confirmBox(`撤銷「${storeName(c.loc)}」這張盤點？\n已盤的格子會作廢，不會動到庫存。`, '撤銷盤點', true)) return;
+  if (!await confirmBox(`撤銷「${storeName(c.loc)}」這張盤點？\n已盤的位置會作廢，不會動到庫存。`, '撤銷盤點', true)) return;
   const done = busy('撤銷中…');
   try {
     await FB.ops.cancelCount({ uid: uid(), countId: c.id, staff: S.admin.staff || '' });
@@ -2275,9 +2275,9 @@ async function submitCountCell() {
   const exp = sc.count.expect || [];
   const zero = exp.filter(c => !got[c]);
   const wrong = Object.keys(got).filter(c => !exp.includes(c));
-  const ok = await confirmBox(`「${sc.count.pos}」這一格完成？共掃了 ${sc.lines.length} 件。\n\n` +
+  const ok = await confirmBox(`「${sc.count.pos}」這個位置完成？共掃了 ${sc.lines.length} 件。\n\n` +
     (Object.keys(got).length ? Object.keys(got).map(c => `${itemName(c)} × ${got[c]}${wrong.includes(c) ? '（位置不符）' : ''}`).join('\n') : '（沒有掃到任何標籤）') +
-    (zero.length ? `\n\n沒掃到、會記為 0：\n${zero.map(itemName).join('、')}` : '') + '\n\n送出後這一格就不能再改。', '這一格完成');
+    (zero.length ? `\n\n沒掃到、會記為 0：\n${zero.map(itemName).join('、')}` : '') + '\n\n送出後這個位置就不能再改。', '這個位置完成');
   if (!ok) return;
   const done = busy('送出中…');
   try {
@@ -2287,7 +2287,7 @@ async function submitCountCell() {
     sc.last = null;
     saveCart();
     SND.done();
-    toast(r.all ? '全部格子都完成了，等管理者確認' : `「${sc.count.pos}」完成`, 'ok');
+    toast(r.all ? '全部位置都完成了，等管理者確認' : `「${sc.count.pos}」完成`, 'ok');
     const back = { id: sc.count.id, admin: sc.count.admin, push: false };
     if (r.all && !sc.count.admin) { show('home', { push: false }); history.replaceState({ view: 'home' }, '', ''); return; }
     show('countDetail', back);
@@ -2894,7 +2894,7 @@ function fitText(g, text, cx, top, maxW, maxH, maxSize, minSize) {
 }
 
 
-// 位置代號：A01～A06（A 箱第幾格）、A0、B、X、急救包。優先用目前門市的設定，沒有就用其他門市的。
+// 位置代號：A01～A06（A 箱裡第幾包大夾鏈袋）、A0、B、X、急救包。優先用目前門市的設定，沒有就用其他門市的。
 function itemLoc(code) {
   const order = [curStore(), ...storeCodes()].filter(Boolean);
   for (const loc of order) {
@@ -3391,7 +3391,7 @@ function openItemForm(code) {
       (it ? '' : field('品項代碼（建立後不能改）', `<input id="fCode" type="text" autocapitalize="characters" maxlength="6" value="${esc(suggestCode(cat0))}">`)) +
       `<label class="row"><input type="checkbox" id="fActive" ${it?.active === false ? '' : 'checked'}> 啟用</label>`,
     extra: `<div class="card"><h3>各地點設定</h3>
-      <p class="muted small" style="margin:0 0 8px">位置：A01～A06＝A 箱第幾格、A0＝A 箱、B＝B 箱、X＝不在箱內。基準量 0＝不列入待補。</p>
+      <p class="muted small" style="margin:0 0 8px">位置：A01～A06＝A 箱裡第幾包（大夾鏈袋）、A0＝A 箱、B＝B 箱、X＝不在箱內。基準量 0＝不列入待補。</p>
       <div class="tblwrap"><table class="cfgtbl"><thead><tr><th>地點</th><th>位置</th><th>基準量</th><th>使用中位置</th></tr></thead><tbody>${rows}</tbody></table></div></div>` +
       (it ? `<button class="btn ghost block" id="fPrint">🏷️ 列印這個品項的標籤</button>` : ''),
     onSave: () => saveItem(code)
