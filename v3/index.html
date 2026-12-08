@@ -180,6 +180,14 @@
         <button data-go="anomaly"><span class="ic">⚠️</span>異常統計</button>
         <button data-go="usage"><span class="ic">📈</span>用量分析</button>
       </div>
+      <h3 style="margin:18px 4px 8px">設定管理</h3>
+      <div class="menu">
+        <button data-go="cfg:items"><span class="ic">🧾</span>品項管理</button>
+        <button data-go="cfg:locs"><span class="ic">📍</span>地點管理</button>
+        <button data-go="cfg:staff"><span class="ic">👤</span>人員管理</button>
+        <button data-go="cfg:devices"><span class="ic">📱</span>裝置管理</button>
+        <button data-go="cfg:admins"><span class="ic">🔑</span>管理者名單</button>
+      </div>
     </section>
 
     <!-- 庫存總覽 -->
@@ -191,7 +199,7 @@
       </div>
       <div class="card">
         <div class="seg" id="ovGroup" style="margin-bottom:8px">
-          <button data-g="store" class="on">三家門市</button>
+          <button data-g="store" class="on">門市</button>
           <button data-g="wh">倉庫</button>
           <button data-g="all">全部地點</button>
         </div>
@@ -313,6 +321,31 @@
       <div class="totalbar">
         <div class="t">共 <b id="lblTotal">0</b> 張</div>
         <button class="btn" id="lblPrint" disabled>列印</button>
+      </div>
+    </section>
+
+    <!-- 設定管理：清單 -->
+    <section data-view="cfg" hidden>
+      <div class="viewhead">
+        <button class="back" data-go="admin">← 管理</button>
+        <h2 id="cfgTitle">設定管理</h2>
+        <button class="link" id="cfgAdd">＋新增</button>
+      </div>
+      <div class="card" id="cfgTools"></div>
+      <div id="cfgBody"></div>
+    </section>
+
+    <!-- 設定管理：新增／修改 -->
+    <section data-view="cfgForm" hidden>
+      <div class="viewhead">
+        <button class="back" data-back>← 返回</button>
+        <h2 id="cfTitle">修改</h2>
+      </div>
+      <div class="card" id="cfBody"></div>
+      <div id="cfExtra"></div>
+      <div class="totalbar">
+        <div class="t small muted" id="cfHint"></div>
+        <button class="btn" id="cfSave">儲存</button>
       </div>
     </section>
   </main>

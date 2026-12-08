@@ -316,3 +316,18 @@ dialog .row { justify-content: flex-end; }
 #scanList.chk .chkhead { font-weight: 800; color: #8a5a00; padding-top: 12px; }
 #scanList.chk .chkrow.extra .q { color: #8a5a00; }
 .rc .pick2 button.found { border-color: var(--line); color: var(--in); }
+
+/* 設定管理 */
+.cfgrow { cursor: pointer; }
+.cfgrow .q { font-weight: 800; font-size: 20px; min-width: 1.6em; }
+.ro { font-weight: 800; font-size: 18px; padding: 6px 0; }
+.tblwrap { overflow-x: auto; }
+.cfgtbl { border-collapse: collapse; width: 100%; font-size: 14px; }
+.cfgtbl th { text-align: left; color: var(--muted); font-weight: 700; padding: 4px; white-space: nowrap; }
+.cfgtbl td { padding: 4px; border-top: 1px solid var(--line); white-space: nowrap; }
+.cfgtbl select, .cfgtbl input { padding: 6px; font-size: 14px; min-width: 0; }
+.cfgtbl input[data-f="base"] { width: 4.5em; }
+.cfgtbl input[data-f="inUse"] { width: 9em; }
+.danger-text { color: var(--danger); }
+#cfExtra .btn.block { margin-top: 12px; }
+#cfgQ { width: 100%; }

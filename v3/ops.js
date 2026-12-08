@@ -18,11 +18,13 @@ export function makeOps(F, db) {
     return Array.from(a, x => x.toString(16).padStart(2, '0')).join('');
   }
 
-  // 第一次綁定：寫入裝置密鑰＋自己的綁定紀錄（同一批）。裝置碼不存在或已被綁定時會被規則拒絕。
+  // 第一次綁定：寫入裝置密鑰（deviceKeys，任何人都讀不到）＋綁定時間＋自己的綁定紀錄（同一批）。
+  // 裝置碼不存在、已停用或已被綁定時會被規則拒絕。
   async function bindNew(uid, code) {
     const key = newKey();
     const wb = writeBatch(db);
-    wb.update(doc(db, 'devices', code), { key, boundAt: serverTimestamp(), boundUid: uid });
+    wb.set(doc(db, 'deviceKeys', code), { key });
+    wb.update(doc(db, 'devices', code), { boundAt: serverTimestamp(), boundUid: uid });
     wb.set(doc(db, 'bindings', uid), { code, key, at: serverTimestamp() });
     await wb.commit();
     return { code, key };
@@ -39,8 +41,64 @@ export function makeOps(F, db) {
   async function myDevice(code) {
     const s = await getDoc(doc(db, 'devices', code));
     const d = s.data();
-    return { code, loc: d.loc || '', name: d.name, role: d.role };
+    return { code, loc: d.loc || '', name: d.name, role: d.role, active: d.active !== false };
   }
+
+  // ───── 管理者：設定（品項、地點、各地點品項、人員）─────
+  // docs：要改的設定文件名稱，例如 ['items', 'locationItems']；mutate(lists) 直接修改 lists[文件名]。
+  // 在交易裡讀最新的設定再改（兩位管理者同時改也不會互相蓋掉），同一次更新 config/meta 版本號。
+  async function updateConfig(uid, docs, mutate) {
+    return runTransaction(db, async tx => {
+      const lists = {};
+      for (const d of docs) {
+        const s = await tx.get(doc(db, 'config', d));
+        lists[d] = JSON.parse(JSON.stringify(s.data()?.list || {}));
+      }
+      const r = mutate(lists);
+      const at = serverTimestamp();
+      for (const d of docs) tx.set(doc(db, 'config', d), { list: lists[d], at, by: uid });
+      tx.set(doc(db, 'config', 'meta'), { version: Date.now(), at, by: uid });
+      return r;
+    });
+  }
+
+  // ───── 管理者：裝置 ─────
+  // prev：修改時傳入目前的裝置資料（保留綁定時間與身分）。整份覆寫，順便清掉舊版留下的 key 欄位。
+  async function saveDevice(uid, code, { loc, name, role, active }, isNew, prev = null) {
+    const ref = doc(db, 'devices', code);
+    const data = { loc, name, role, active, at: serverTimestamp(), by: uid };
+    if (isNew) {
+      const s = await getDoc(ref).catch(() => null);
+      if (s?.exists()) throw new Error(`裝置碼「${code}」已經存在`);
+      await F.setDoc(ref, { ...data, boundAt: null, boundUid: null });
+    } else {
+      await F.setDoc(ref, { ...data, boundAt: prev?.boundAt ?? null, boundUid: prev?.boundUid ?? null });
+    }
+  }
+  // 重設綁定：密鑰清空（舊的綁定立即失效），這個裝置碼可以重新綁到另一台
+  async function resetDeviceBinding(uid, code) {
+    const wb = writeBatch(db);
+    wb.set(doc(db, 'deviceKeys', code), { key: '' });
+    wb.update(doc(db, 'devices', code), { boundAt: null, boundUid: null, at: serverTimestamp(), by: uid });
+    await wb.commit();
+  }
+
+  // ───── 管理者名單 ─────
+  // Email 帳號在已綁定的裝置登入、但還不是管理者：送出申請，等現有管理者核准
+  async function requestAdmin(uid, email) {
+    await F.setDoc(doc(db, 'adminRequests', uid), { email, at: serverTimestamp() });
+  }
+  async function approveAdmin(byUid, uid, { name, staff, email }) {
+    const wb = writeBatch(db);
+    wb.set(doc(db, 'admins', uid), { name, staff, email, at: serverTimestamp(), by: byUid });
+    wb.delete(doc(db, 'adminRequests', uid));
+    await wb.commit();
+  }
+  async function rejectAdmin(uid) { await F.deleteDoc(doc(db, 'adminRequests', uid)); }
+  async function updateAdmin(byUid, uid, { name, staff, email }) {
+    await F.setDoc(doc(db, 'admins', uid), { name, staff, email: email || '', at: serverTimestamp(), by: byUid });
+  }
+  async function removeAdmin(uid) { await F.deleteDoc(doc(db, 'admins', uid)); }
 
   // 整批寫入：入庫（期初）、取用、進貨……
   // lines：[{ code, qty }]，同一品項請先合併；qty 帶正負號
@@ -163,7 +221,10 @@ export function makeOps(F, db) {
     await F.updateDoc(doc(db, 'records', recordId), { resp });
   }
 
-  return { ymd, newKey, bindNew, rebind, myDevice, submit, reverse, reconcile, setResp };
+  return {
+    ymd, newKey, bindNew, rebind, myDevice, submit, reverse, reconcile, setResp,
+    updateConfig, saveDevice, resetDeviceBinding, requestAdmin, approveAdmin, rejectAdmin, updateAdmin, removeAdmin
+  };
 }
 
 // 回收桶核對的配對（純計算，不碰資料庫）：

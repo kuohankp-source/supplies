@@ -30,7 +30,6 @@ const ADMIN_IDLE_MS = 30 * 60 * 1000;
 const STAFF_IDLE_MS = 3 * 60 * 60 * 1000;   // 人員代碼閒置 3 小時自動清除
 const HISTORY_MAX_DAYS = 92;                 // 紀錄查詢一次最多 3 個月
 const CATEGORY_ORDER = ['零配件', '文具', '消耗品', '營業用品', '紙本', '貼紙', '環境清潔', '急救用品'];
-const STORES = ['D', 'S', 'M'];
 
 const S = {
   device: null,      // { code, key, loc, name, role }
@@ -107,7 +106,10 @@ function itemName(code) { return itemMap()[code]?.name || code; }
 function staffName(code) { return (S.data?.staff || []).find(s => s.code === code)?.name || code; }
 function locations() { return S.data?.locations || []; }
 function storeName(code) { return locations().find(s => s.code === code)?.name || code || ''; }
-function isStoreLoc(code) { return STORES.includes(code); }
+// 門市名單從設定讀（類型＝門市、沒有停用）；新增門市只要在「地點管理」加一筆
+function storeCodes() { return locations().filter(l => l.type === '門市' && l.active !== false).map(l => l.code); }
+function isStoreLoc(code) { return !!code && storeCodes().includes(code); }
+function activeLocations() { return locations().filter(l => l.active !== false); }
 function locConf(loc, code) { return S.data?.locItems?.[loc]?.[code]; }
 function sortedCategories(items) {
   const set = [...new Set(items.map(i => i.category))];
@@ -309,20 +311,31 @@ async function loadConfig(version) {
     .map(id => F.getDoc(dref('config', id)).then(s => s.data()?.list || {})));
   const items = Object.entries(it).map(([code, v]) => ({ code, name: v.name, category: v.category, active: v.active !== false }))
     .sort((a, b) => a.code.localeCompare(b.code));
-  const locs = Object.entries(lo).map(([code, v]) => ({ code, ...v })).sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
-  const staff = Object.entries(st).map(([code, v]) => ({ code, name: v.name, active: v.active !== false }));
-  S.data = { version, items, locItems: li, staff, locations: locs, stores: locs.filter(l => isStoreLoc(l.code)) };
+  const locs = Object.entries(lo).map(([code, v]) => ({ code, ...v, active: v.active !== false }))
+    .sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
+  const staff = Object.entries(st).map(([code, v]) => ({ code, name: v.name, active: v.active !== false }))
+    .sort((a, b) => a.code.localeCompare(b.code));
+  S.data = { version, items, locItems: li, staff, locations: locs };
+  S.data.stores = locs.filter(l => isStoreLoc(l.code));
   save(KEY.data, S.data);
   renderTopbar();
   if (S.view === 'home') renderHome();
   if (S.view === 'admin') renderAdmin();
+  if (S.view === 'cfg') renderCfg();
 }
 
-// 裝置資料（地點、名稱、角色）：設定試算表改了會跟著變
+// 裝置資料（地點、名稱、角色）：管理者在「裝置管理」改了會跟著變。
+// 被重設綁定或停用時讀不到（規則拒絕）→ 用保存的密鑰重綁也會失敗 → 回到綁定畫面。
 async function refreshDevice() {
-  const s = await F.getDoc(dref('devices', S.device.code));
+  let s;
+  try {
+    s = await F.getDoc(dref('devices', S.device.code));
+  } catch (e) {
+    if (fbErr(e).code === 'denied') { await ensureBinding(); s = await F.getDoc(dref('devices', S.device.code)); }
+    else throw e;
+  }
   const d = s.data();
-  if (!d || d.role === '停用' || d.key !== S.device.key) { resetDevice(); return; }
+  if (!d || d.active === false || d.role === '停用') { resetDevice(); return; }
   Object.assign(S.device, { loc: d.loc || '', name: d.name, role: d.role });
   save(KEY.device, S.device);
   renderTopbar();
@@ -340,7 +353,8 @@ window.addEventListener('offline', renderNet);
 
 // ───────────────────────── 畫面切換 ─────────────────────────
 
-const ADMIN_VIEWS = ['admin', 'overview', 'history', 'opening', 'labels', 'anomaly', 'usage'];
+const CFG_VIEWS = ['cfg', 'cfgForm'];
+const ADMIN_VIEWS = ['admin', 'overview', 'history', 'opening', 'labels', 'anomaly', 'usage', ...CFG_VIEWS];
 const isAdminView = v => ADMIN_VIEWS.includes(v);
 const ENTER = {};
 const LEAVE = {};
@@ -1507,8 +1521,13 @@ $('#admLoginBtn').addEventListener('click', async () => {
     await ensureBinding();
     const a = await F.getDoc(dref('admins', cred.user.uid));
     if (!a.exists()) {
+      // 還不是管理者：送出申請，請現有管理者在「管理者名單」核准
+      let sent = false;
+      try { await FB.ops.requestAdmin(cred.user.uid, cred.user.email || email); sent = true; } catch (e) { /* 申請失敗就只提示 */ }
       await backToDevice();
-      throw new AppError('login', '這個帳號不在管理者名單裡（請在設定試算表「管理者」分頁加入 UID 後同步）');
+      throw new AppError('login', sent
+        ? '這個帳號還不是管理者，已送出申請。請現有管理者到「管理 → 管理者名單」核准後再登入。'
+        : '這個帳號不在管理者名單裡');
     }
     save('sup_admin_email', email);
     setAdmin({ uid: cred.user.uid, email, name: a.data().name || email, staff: a.data().staff || '', last: Date.now() });
@@ -1529,13 +1548,13 @@ $('#admLogout').addEventListener('click', () => adminLogout());
 // 管理首頁：頂端切換目前地點（七選一）
 function admLoc() {
   const l = load('sup_admloc', 'W');
-  return locations().some(x => x.code === l) ? l : (locations()[0]?.code || 'W');
+  return activeLocations().some(x => x.code === l) ? l : (activeLocations()[0]?.code || 'W');
 }
 function renderAdmin() {
   if (!S.admin) return;
   $('#admTitle').textContent = '管理（' + S.admin.name + '）';
   const cur = admLoc();
-  $('#admLocs').innerHTML = locations().map(l =>
+  $('#admLocs').innerHTML = activeLocations().map(l =>
     `<button data-admloc="${esc(l.code)}" class="${l.code === cur ? 'on' : ''}">${esc(l.name)}</button>`).join('');
   const l = locations().find(x => x.code === cur);
   $('#admLocInfo').innerHTML = l ? `${esc(l.code)}・${esc(l.type)}${l.note ? '・' + esc(l.note) : ''}` +
@@ -1555,7 +1574,7 @@ $('#admIn').addEventListener('click', () => show('scan', { mgr: { loc: admLoc(),
 const OV = { group: 'store', stock: {}, unsub: [] };
 
 function ovLocs() {
-  const all = locations();
+  const all = activeLocations();
   if (OV.group === 'store') return all.filter(l => isStoreLoc(l.code));
   if (OV.group === 'wh') return all.filter(l => !isStoreLoc(l.code));
   return all;
@@ -1838,7 +1857,7 @@ $('#usCat').addEventListener('change', renderUsage);
 $('#usNonzero').addEventListener('change', renderUsage);
 
 function renderUsage() {
-  const locs = US.loc === 'ALL' ? STORES : [US.loc];
+  const locs = US.loc === 'ALL' ? storeCodes() : [US.loc];
   const val = (m, code) => locs.reduce((a, l) => a + (US.data[m]?.[l]?.[code] || 0), 0);
   const cat = $('#usCat').value;
   const nz = $('#usNonzero').checked;
@@ -1878,7 +1897,7 @@ function renderOpening() {
     </div>`;
   };
   $('#openingList').innerHTML = '<h3 style="margin:4px 0">門市</h3>' + locations().filter(l => isStoreLoc(l.code)).map(row).join('') +
-    '<h3 style="margin:16px 0 4px">倉庫</h3>' + locations().filter(l => !isStoreLoc(l.code)).map(row).join('');
+    '<h3 style="margin:16px 0 4px">倉庫</h3>' + activeLocations().filter(l => !isStoreLoc(l.code)).map(row).join('');
 }
 
 $('#openingList').addEventListener('change', async e => {
@@ -1913,7 +1932,7 @@ function printSettings() {
   return Object.assign({ density: 3, dx: 0, dy: 0, rotate: false }, load(KEY.printer, {}));
 }
 
-ENTER.labels = () => {
+ENTER.labels = (opts = {}) => {
   loadScript(LIB.jsbarcode).then(renderPreview).catch(e => toast(e.message, 'err'));
   loadScript(LIB.niim).catch(() => {});
   const ps = printSettings();
@@ -1922,6 +1941,12 @@ ENTER.labels = () => {
   $('#prDx').value = ps.dx;
   $('#prDy').value = ps.dy;
   $('#prRotate').checked = ps.rotate;
+  if (opts.code && itemMap()[opts.code]) {
+    // 從品項管理過來：直接選好這個品項 1 張
+    LB.cat = itemMap()[opts.code].category;
+    LB.sel = { [opts.code]: 1 };
+    LB.focus = opts.code;
+  }
   renderLabelCats();
   renderLabelList();
   renderPrinter();
@@ -2041,7 +2066,7 @@ function fitText(g, text, cx, top, maxW, maxH, maxSize, minSize) {
 
 // 位置代號：A01～A06（A 箱第幾格）、A0、B、X、急救包。優先用目前門市的設定，沒有就用其他門市的。
 function itemLoc(code) {
-  const order = [curStore(), ...STORES].filter(Boolean);
+  const order = [curStore(), ...storeCodes()].filter(Boolean);
   for (const loc of order) {
     const p = locConf(loc, code)?.position;
     if (p) return locCode(p);
@@ -2215,6 +2240,364 @@ $('#lblPrint').addEventListener('click', async () => {
 });
 
 // ───────────────────────── 啟動 ─────────────────────────
+
+// ───────────────────────── 設定管理（品項、地點、人員、裝置、管理者）─────────────────────────
+// 正本在 Firestore（config/*、devices、admins）；GAS 定時寫回試算表當唯讀副本。
+// 代碼一旦建立就不能改、不能刪（歷史紀錄用代碼記），不用的改成「停用」。
+
+const POSITIONS = ['', 'A01', 'A02', 'A03', 'A04', 'A05', 'A06', 'A0', 'B', 'X', '急救包'];
+function zoneOf(pos) {
+  if (/^A0\d?$/.test(pos)) return '備品A';
+  if (pos === 'B') return '備品B';
+  if (pos === 'X') return '使用中物品旁';
+  if (pos === '急救包') return '急救包';
+  return '';
+}
+const LOC_TYPES = ['主倉庫', '子倉庫', '門市'];
+const CFG_KIND = { items: '品項管理', locs: '地點管理', staff: '人員管理', devices: '裝置管理', admins: '管理者名單' };
+const CF = { kind: 'items', q: '', showOff: false, devices: null, admins: null, reqs: null, form: null };
+
+ENTER.cfg = (opts = {}) => {
+  if (opts.arg && CFG_KIND[opts.arg]) { CF.kind = opts.arg; CF.q = ''; }
+  $('#cfgTitle').textContent = CFG_KIND[CF.kind];
+  $('#cfgAdd').hidden = CF.kind === 'admins';
+  renderCfgTools();
+  if (CF.kind === 'devices' || CF.kind === 'admins') loadCfgRemote();
+  renderCfg();
+};
+
+function renderCfgTools() {
+  const search = ['items', 'devices'].includes(CF.kind);
+  const off = CF.kind !== 'admins';
+  $('#cfgTools').hidden = !search && !off;
+  $('#cfgTools').innerHTML =
+    (search ? `<input id="cfgQ" type="search" placeholder="搜尋名稱或代碼" value="${esc(CF.q)}" style="margin-bottom:8px">` : '') +
+    (off ? `<label class="row small"><input type="checkbox" id="cfgOff" ${CF.showOff ? 'checked' : ''}> 顯示已停用</label>` : '') +
+    (CF.kind === 'items' ? '<p class="muted small" style="margin:6px 0 0">品項代碼建立後不能改；不用的品項請停用。</p>' : '') +
+    (CF.kind === 'devices' ? '<p class="muted small" style="margin:6px 0 0">換手機或手機遺失時按「重設綁定」，舊手機立刻失效，再用同一個裝置碼綁新手機。</p>' : '');
+  $('#cfgQ')?.addEventListener('input', e => { CF.q = e.target.value.trim(); renderCfg(); });
+  $('#cfgOff')?.addEventListener('change', e => { CF.showOff = e.target.checked; renderCfg(); });
+}
+
+async function loadCfgRemote() {
+  try {
+    if (CF.kind === 'devices') {
+      const qs = await F.getDocs(F.collection(FB.db, 'devices'));
+      CF.devices = qs.docs.map(d => ({ code: d.id, ...d.data() })).sort((a, b) => a.code.localeCompare(b.code));
+      // 切換成 App 管理前的裝置資料裡還有 key 欄位：清掉（密鑰已經搬到 deviceKeys）
+      for (const d of CF.devices.filter(x => 'key' in x)) {
+        await FB.ops.saveDevice(uid(), d.code, { loc: d.loc || '', name: d.name || d.code, role: d.role === '管理' ? '管理' : '門市', active: d.active !== false }, false, d)
+          .catch(e => console.warn('清除舊欄位失敗', d.code, e));
+        delete d.key;
+      }
+    } else {
+      const [a, r] = await Promise.all([F.getDocs(F.collection(FB.db, 'admins')), F.getDocs(F.collection(FB.db, 'adminRequests'))]);
+      CF.admins = a.docs.map(d => ({ uid: d.id, ...d.data() }));
+      CF.reqs = r.docs.map(d => ({ uid: d.id, ...d.data() }));
+    }
+  } catch (e) { toast(fbErr(e).message, 'err'); }
+  if (S.view === 'cfg') renderCfg();
+}
+
+const offTag = on => on === false ? '<span class="tag done">停用</span>' : '';
+const match = (q, ...xs) => !q || xs.some(x => String(x || '').toUpperCase().includes(q.toUpperCase()));
+
+function renderCfg() {
+  const box = $('#cfgBody');
+  const k = CF.kind;
+  if (k === 'items') {
+    const items = (S.data?.items || []).filter(i => (CF.showOff || i.active) && match(CF.q, i.name, i.code));
+    box.innerHTML = sortedCategories(items).map(cat => `<div class="card"><h3>${esc(cat)}</h3><ul class="list">` +
+      items.filter(i => i.category === cat).map(i => {
+        const where = storeCodes().map(l => { const c = locConf(l, i.code); return c?.position ? `${storeName(l)} ${c.position}${c.base ? '・' + c.base : ''}` : ''; })
+          .filter(Boolean).join('　');
+        return `<li class="cfgrow" data-edit="${esc(i.code)}"><div class="grow"><b>${esc(i.name)}</b> ${offTag(i.active)}
+          <div class="muted small">${esc(i.code)}${where ? '　' + esc(where) : ''}</div></div><span class="muted">›</span></li>`;
+      }).join('') + '</ul></div>').join('') || '<div class="empty">沒有品項</div>';
+  } else if (k === 'locs') {
+    const ls = locations().filter(l => CF.showOff || l.active !== false);
+    box.innerHTML = '<div class="card"><ul class="list">' + ls.map(l => `
+      <li class="cfgrow" data-edit="${esc(l.code)}"><div class="grow"><b>${esc(l.name)}</b> ${offTag(l.active)}
+        <div class="muted small">${esc(l.code)}・${esc(l.type)}${l.type === '子倉庫' && l.store ? '（' + esc(storeName(l.store)) + '）' : ''}${l.note ? '・' + esc(l.note) : ''}</div></div><span class="muted">›</span></li>`).join('') +
+      '</ul></div><p class="muted small">地點代碼建立後不能改。新增門市後，到「裝置管理」幫那家店的手機建立裝置碼。</p>';
+  } else if (k === 'staff') {
+    const st = (S.data?.staff || []).filter(s => CF.showOff || s.active);
+    box.innerHTML = '<div class="card"><ul class="list">' + st.map(s => `
+      <li class="cfgrow" data-edit="${esc(s.code)}"><div class="q">${esc(s.code)}</div><div class="grow"><b>${esc(s.name)}</b> ${offTag(s.active)}</div><span class="muted">›</span></li>`).join('') +
+      '</ul></div><p class="muted small">人員代碼是一個英文字母，建立後不能改；離職請停用。</p>';
+  } else if (k === 'devices') {
+    if (!CF.devices) { box.innerHTML = '<div class="empty">讀取中…</div>'; return; }
+    const ds = CF.devices.filter(d => (CF.showOff || d.active !== false) && match(CF.q, d.code, d.name, storeName(d.loc)));
+    box.innerHTML = '<div class="card"><ul class="list">' + ds.map(d => {
+      const bound = d.boundAt?.toDate ? '已綁定 ' + fmtTime(d.boundAt.toDate()).slice(5) : '未綁定';
+      return `<li class="cfgrow" data-edit="${esc(d.code)}"><div class="grow"><b>${esc(d.code)}</b>　${esc(d.name)} ${offTag(d.active)}
+        <div class="muted small">${esc(d.loc ? storeName(d.loc) : '不指定地點')}・${esc(d.role)}・${esc(bound)}</div></div><span class="muted">›</span></li>`;
+    }).join('') + '</ul></div>';
+  } else if (k === 'admins') {
+    if (!CF.admins) { box.innerHTML = '<div class="empty">讀取中…</div>'; return; }
+    box.innerHTML = (CF.reqs.length ? '<div class="card"><h3>等待核准</h3><ul class="list">' + CF.reqs.map(r => `
+        <li><div class="grow"><b>${esc(r.email)}</b><div class="muted small">${r.at?.toDate ? esc(fmtTime(r.at.toDate())) : ''} 申請</div></div>
+          <button class="btn ghost" data-reject="${esc(r.uid)}" style="margin:0">拒絕</button>
+          <button class="btn" data-approve="${esc(r.uid)}" style="margin:0">核准</button></li>`).join('') + '</ul></div>' : '') +
+      '<div class="card"><h3>管理者</h3><ul class="list">' + CF.admins.map(a => `
+        <li class="cfgrow" data-edit="${esc(a.uid)}"><div class="grow"><b>${esc(a.name)}</b>${a.uid === S.admin?.uid ? ' <span class="tag">我</span>' : ''}
+          <div class="muted small">${esc(a.email || '')}${a.staff ? '・人員 ' + esc(a.staff) : ''}</div></div><span class="muted">›</span></li>`).join('') + '</ul></div>' +
+      '<p class="muted small">新增管理者：先由老闆在 Firebase 主控台（Authentication）建立 Email 帳號，對方在任何一台已綁定的手機按「管理登入」，這裡就會出現申請，按「核准」即可。</p>';
+  }
+}
+
+$('#cfgBody').addEventListener('click', async e => {
+  const ap = e.target.closest('[data-approve]');
+  if (ap) { openAdminForm(CF.reqs.find(r => r.uid === ap.dataset.approve), true); return; }
+  const rj = e.target.closest('[data-reject]');
+  if (rj) {
+    if (!await confirmBox('拒絕這個管理者申請？', '拒絕', true)) return;
+    await cfgRun(() => FB.ops.rejectAdmin(rj.dataset.reject), '已拒絕');
+    loadCfgRemote();
+    return;
+  }
+  const ed = e.target.closest('[data-edit]');
+  if (!ed) return;
+  const id = ed.dataset.edit;
+  ({ items: openItemForm, locs: openLocForm, staff: openStaffForm, devices: openDeviceForm,
+     admins: uid => openAdminForm(CF.admins.find(a => a.uid === uid), false) })[CF.kind](id);
+});
+$('#cfgAdd').addEventListener('click', () => ({ items: openItemForm, locs: openLocForm, staff: openStaffForm, devices: openDeviceForm })[CF.kind]?.(null));
+
+// 執行一個寫入，處理忙碌、錯誤訊息
+async function cfgRun(fn, okMsg) {
+  const done = busy('儲存中…');
+  try {
+    await fn();
+    touchAdmin();
+    if (okMsg) toast(okMsg, 'ok');
+    return true;
+  } catch (e) {
+    toast(e instanceof AppError || !e.code ? e.message : fbErr(e).message, 'err');
+    return false;
+  } finally { done(); }
+}
+
+// ── 共用表單畫面 ──
+function openForm({ title, html, onSave, extra = '', hint = '' }) {
+  CF.form = { onSave };
+  show('cfgForm');
+  $('#cfTitle').textContent = title;
+  $('#cfBody').innerHTML = html;
+  $('#cfExtra').innerHTML = extra;
+  $('#cfHint').textContent = hint;
+  $('#cfSave').textContent = '儲存';
+}
+ENTER.cfgForm = () => { if (!CF.form) show('cfg', { push: false }); };
+$('#cfSave').addEventListener('click', async () => {
+  if (!CF.form) return;
+  if (await CF.form.onSave()) { CF.form = null; history.back(); }
+});
+const fv = id => $('#' + id)?.value.trim() ?? '';
+const fc = id => !!$('#' + id)?.checked;
+const field = (label, inner) => `<label class="field"><span>${label}</span>${inner}</label>`;
+const opt = (v, t, cur) => `<option value="${esc(v)}" ${v === cur ? 'selected' : ''}>${esc(t)}</option>`;
+const fail = msg => { toast(msg, 'err'); return false; };
+
+// ── 品項 ──
+function suggestCode(cat) {
+  const items = S.data?.items || [];
+  const same = items.filter(i => i.category === cat).map(i => i.code);
+  const cnt = {};
+  same.forEach(c => { const p = c.replace(/\d+$/, ''); cnt[p] = (cnt[p] || 0) + 1; });
+  const prefix = Object.keys(cnt).sort((a, b) => cnt[b] - cnt[a])[0];
+  if (!prefix) return '';
+  let n = 0;
+  items.forEach(i => { const m = i.code.match(new RegExp('^' + prefix + '(\\d+)$')); if (m) n = Math.max(n, +m[1]); });
+  return prefix + String(n + 1).padStart(2, '0');
+}
+
+function openItemForm(code) {
+  const it = code ? itemMap()[code] : null;
+  const cats = sortedCategories(S.data?.items || []);
+  const cat0 = it?.category || cats[0] || '';
+  const rows = activeLocations().map(l => {
+    const c = locConf(l.code, code) || {};
+    return `<tr data-loc="${esc(l.code)}"><td><b>${esc(l.name)}</b></td>
+      <td><select data-f="position">${POSITIONS.map(p => opt(p, p || '—', c.position || '')).join('')}</select></td>
+      <td><input data-f="base" type="number" min="0" step="1" inputmode="numeric" value="${Number(c.base) || 0}"></td>
+      <td><input data-f="inUse" type="text" value="${esc(c.inUse || '')}" placeholder="使用中位置"></td></tr>`;
+  }).join('');
+  openForm({
+    title: it ? '修改品項' : '新增品項',
+    html: (it ? field('品項代碼', `<div class="ro">${esc(code)}</div>`) : '') +
+      field('名稱', `<input id="fName" type="text" maxlength="30" value="${esc(it?.name || '')}">`) +
+      field('類別', `<select id="fCat">${cats.map(c => opt(c, c, cat0)).join('')}${opt('__new', '＋新類別…', '')}</select>
+        <input id="fCatNew" type="text" maxlength="10" placeholder="新類別名稱" hidden style="margin-top:6px">`) +
+      (it ? '' : field('品項代碼（建立後不能改）', `<input id="fCode" type="text" autocapitalize="characters" maxlength="6" value="${esc(suggestCode(cat0))}">`)) +
+      `<label class="row"><input type="checkbox" id="fActive" ${it?.active === false ? '' : 'checked'}> 啟用</label>`,
+    extra: `<div class="card"><h3>各地點設定</h3>
+      <p class="muted small" style="margin:0 0 8px">位置：A01～A06＝A 箱第幾格、A0＝A 箱、B＝B 箱、X＝不在箱內。基準量 0＝不列入待補。</p>
+      <div class="tblwrap"><table class="cfgtbl"><thead><tr><th>地點</th><th>位置</th><th>基準量</th><th>使用中位置</th></tr></thead><tbody>${rows}</tbody></table></div></div>` +
+      (it ? `<button class="btn ghost block" id="fPrint">🏷️ 列印這個品項的標籤</button>` : ''),
+    onSave: () => saveItem(code)
+  });
+  $('#fCat').addEventListener('change', e => {
+    $('#fCatNew').hidden = e.target.value !== '__new';
+    if (!it && e.target.value !== '__new') $('#fCode').value = suggestCode(e.target.value);
+  });
+  $('#fPrint')?.addEventListener('click', () => show('labels', { code }));
+}
+
+async function saveItem(code) {
+  const name = fv('fName');
+  let category = fv('fCat');
+  if (category === '__new') category = fv('fCatNew');
+  const newCode = code || fv('fCode').toUpperCase();
+  if (!name) return fail('請輸入名稱');
+  if (!category) return fail('請選擇或輸入類別');
+  if (!/^[A-Z][A-Z0-9]{1,5}$/.test(newCode)) return fail('品項代碼要用英文字母開頭，2～6 碼英數字（例如 C10）');
+  if (!code && itemMap()[newCode]) return fail(`品項代碼「${newCode}」已經有了`);
+  const per = {};
+  for (const tr of $$('#cfExtra tr[data-loc]')) {
+    const g = f => tr.querySelector(`[data-f="${f}"]`).value.trim();
+    const base = Number(g('base') || 0);
+    if (!Number.isInteger(base) || base < 0) return fail('基準量要是 0 以上的整數');
+    per[tr.dataset.loc] = { position: g('position'), zone: zoneOf(g('position')), inUse: g('inUse'), base };
+  }
+  return cfgRun(() => FB.ops.updateConfig(uid(), ['items', 'locationItems'], l => {
+    if (!code && l.items[newCode]) throw new Error(`品項代碼「${newCode}」已經有了`);
+    l.items[newCode] = { ...(l.items[newCode] || {}), name, category, active: fc('fActive') };
+    Object.entries(per).forEach(([loc, v]) => {
+      const had = l.locationItems[loc]?.[newCode];
+      if (!had && !v.position && !v.base && !v.inUse) return;   // 沒設定的地點不用寫
+      (l.locationItems[loc] = l.locationItems[loc] || {})[newCode] = v;
+    });
+  }), code ? '已儲存' : `已新增「${name}」（${newCode}）`);
+}
+
+// ── 地點 ──
+function openLocForm(code) {
+  const l = code ? locations().find(x => x.code === code) : null;
+  const stores = storeCodes();
+  openForm({
+    title: l ? '修改地點' : '新增地點',
+    html: (l ? field('地點代碼', `<div class="ro">${esc(code)}</div>`)
+             : field('地點代碼（建立後不能改，1～3 個英文字母）', '<input id="fCode" type="text" autocapitalize="characters" maxlength="3">')) +
+      field('名稱', `<input id="fName" type="text" maxlength="20" value="${esc(l?.name || '')}">`) +
+      field('類型', `<select id="fType">${LOC_TYPES.map(t => opt(t, t, l?.type || '門市')).join('')}</select>`) +
+      `<div id="fStoreBox">${field('在哪一家店內', `<select id="fStore">${opt('', '—', l?.store || '')}${stores.map(s => opt(s, storeName(s), l?.store || '')).join('')}</select>`)}</div>` +
+      field('備註', `<input id="fNote" type="text" maxlength="30" value="${esc(l?.note || '')}">`) +
+      `<label class="row"><input type="checkbox" id="fActive" ${l?.active === false ? '' : 'checked'}> 啟用</label>`,
+    hint: '停用的地點不會出現在選單裡，歷史紀錄照樣查得到',
+    onSave: () => saveLoc(code)
+  });
+  const sync = () => { $('#fStoreBox').hidden = fv('fType') !== '子倉庫'; };
+  $('#fType').addEventListener('change', sync);
+  sync();
+}
+
+async function saveLoc(code) {
+  const c = code || fv('fCode').toUpperCase();
+  const name = fv('fName'), type = fv('fType');
+  if (!/^[A-Z]{1,3}$/.test(c)) return fail('地點代碼要是 1～3 個英文字母');
+  if (!code && locations().some(x => x.code === c)) return fail(`地點代碼「${c}」已經有了`);
+  if (!name) return fail('請輸入名稱');
+  const store = type === '門市' ? c : type === '子倉庫' ? fv('fStore') : '';
+  if (type === '子倉庫' && !store) return fail('子倉庫請選擇在哪一家店內');
+  return cfgRun(() => FB.ops.updateConfig(uid(), ['locations'], l => {
+    if (!code && l.locations[c]) throw new Error(`地點代碼「${c}」已經有了`);
+    const order = l.locations[c]?.order ?? Math.max(-1, ...Object.values(l.locations).map(x => x.order ?? 0)) + 1;
+    l.locations[c] = { ...(l.locations[c] || {}), name, type, store, note: fv('fNote'), active: fc('fActive'), order };
+  }), code ? '已儲存' : `已新增地點「${name}」`);
+}
+
+// ── 人員 ──
+function openStaffForm(code) {
+  const s = code ? (S.data?.staff || []).find(x => x.code === code) : null;
+  openForm({
+    title: s ? '修改人員' : '新增人員',
+    html: (s ? field('人員代碼', `<div class="ro">${esc(code)}</div>`)
+             : field('人員代碼（一個英文字母，建立後不能改）', '<input id="fCode" type="text" autocapitalize="characters" maxlength="1">')) +
+      field('姓名', `<input id="fName" type="text" maxlength="10" value="${esc(s?.name || '')}">`) +
+      `<label class="row"><input type="checkbox" id="fActive" ${s?.active === false ? '' : 'checked'}> 啟用（離職請取消勾選）</label>`,
+    onSave: async () => {
+      const c = code || fv('fCode').toUpperCase(), name = fv('fName');
+      if (!/^[A-Z]$/.test(c)) return fail('人員代碼要是一個英文字母');
+      if (!code && (S.data?.staff || []).some(x => x.code === c)) return fail(`人員代碼「${c}」已經有人用了（含已停用）`);
+      if (!name) return fail('請輸入姓名');
+      return cfgRun(() => FB.ops.updateConfig(uid(), ['staff'], l => {
+        if (!code && l.staff[c]) throw new Error(`人員代碼「${c}」已經有人用了`);
+        l.staff[c] = { name, active: fc('fActive') };
+      }), code ? '已儲存' : `已新增人員 ${c} ${name}`);
+    }
+  });
+}
+
+// ── 裝置 ──
+function openDeviceForm(code) {
+  const d = code ? CF.devices?.find(x => x.code === code) : null;
+  const locs = activeLocations();
+  openForm({
+    title: d ? '修改裝置' : '新增裝置',
+    html: (d ? field('裝置碼', `<div class="ro">${esc(code)}</div>`)
+             : field('裝置碼（2～10 碼英數字，例如 TD03）', '<input id="fCode" type="text" autocapitalize="characters" maxlength="10">')) +
+      field('裝置名稱', `<input id="fName" type="text" maxlength="30" value="${esc(d?.name || '')}" placeholder="例如 北屯櫃台手機">`) +
+      field('角色', `<select id="fRole">${opt('門市', '門市（店員用）', d?.role || '門市')}${opt('管理', '管理（老闆、店長的手機）', d?.role || '')}</select>`) +
+      field('地點', `<select id="fLoc">${opt('', '不指定', d?.loc || '')}${locs.filter(l => l.type === '門市').map(l => opt(l.code, l.name, d?.loc || '')).join('')}</select>`) +
+      `<label class="row"><input type="checkbox" id="fActive" ${d?.active === false ? '' : 'checked'}> 啟用（停用會同時讓這台手機失效）</label>`,
+    extra: d ? `<div class="card"><h3>綁定</h3><p class="small">${d.boundAt?.toDate ? '已綁定（' + esc(fmtTime(d.boundAt.toDate())) + '）' : '還沒有綁定手機'}</p>
+      <button class="btn ghost block danger-text" id="fReset">重設綁定</button>
+      <p class="muted small">換手機或手機遺失時使用：舊手機立刻失效，再用這個裝置碼綁新手機。</p></div>` : '',
+    onSave: () => saveDevice(code, d)
+  });
+  $('#fReset')?.addEventListener('click', async () => {
+    if (!await confirmBox(`重設「${code} ${d.name}」的綁定？\n目前綁定的手機會立刻失效，需要重新輸入裝置碼。`, '重設綁定', true)) return;
+    if (await cfgRun(() => FB.ops.resetDeviceBinding(uid(), code), '已重設綁定')) { CF.form = null; history.back(); loadCfgRemote(); }
+  });
+}
+
+async function saveDevice(code, d) {
+  const c = code || fv('fCode').toUpperCase();
+  const name = fv('fName'), role = fv('fRole'), loc = fv('fLoc'), active = fc('fActive');
+  if (!/^[A-Z0-9]{2,10}$/.test(c)) return fail('裝置碼要是 2～10 碼英文字母或數字');
+  if (!code && CF.devices?.some(x => x.code === c)) return fail(`裝置碼「${c}」已經有了`);
+  if (!name) return fail('請輸入裝置名稱');
+  if (role === '門市' && !loc) return fail('門市裝置請選擇地點');
+  if (code === S.device?.code && !active) return fail('不能停用目前正在使用的這台裝置');
+  const ok = await cfgRun(async () => {
+    await FB.ops.saveDevice(uid(), c, { loc, name, role, active }, !code, d);
+    if (code && !active && d?.boundAt) await FB.ops.resetDeviceBinding(uid(), c);
+  }, code ? '已儲存' : `已新增裝置 ${c}，請在那台手機輸入這個裝置碼綁定`);
+  if (ok) loadCfgRemote();
+  return ok;
+}
+
+// ── 管理者 ──
+function openAdminForm(a, isReq) {
+  if (!a) return;
+  const self = a.uid === S.admin?.uid;
+  const staff = (S.data?.staff || []).filter(s => s.active);
+  openForm({
+    title: isReq ? '核准管理者' : '修改管理者',
+    html: field('Email', `<div class="ro">${esc(a.email || '')}</div>`) +
+      field('顯示名稱', `<input id="fName" type="text" maxlength="20" value="${esc(a.name || '')}" placeholder="例如 店長">`) +
+      field('對應的人員代碼（操作紀錄記在這個人名下）', `<select id="fStaff">${opt('', '不指定', a.staff || '')}${staff.map(s => opt(s.code, s.code + ' ' + s.name, a.staff || '')).join('')}</select>`),
+    extra: !isReq && !self ? '<button class="btn ghost block danger-text" id="fRemove">取消這位的管理者資格</button>' : '',
+    hint: isReq ? '核准後對方重新登入就能使用管理功能' : '',
+    onSave: async () => {
+      const v = { name: fv('fName'), staff: fv('fStaff'), email: a.email || '' };
+      if (!v.name) return fail('請輸入顯示名稱');
+      const ok = await cfgRun(() => isReq ? FB.ops.approveAdmin(uid(), a.uid, v) : FB.ops.updateAdmin(uid(), a.uid, v),
+        isReq ? `已核准 ${v.name}` : '已儲存');
+      if (ok) {
+        if (self) setAdmin({ ...S.admin, name: v.name, staff: v.staff });
+        loadCfgRemote();
+      }
+      return ok;
+    }
+  });
+  $('#cfSave').textContent = isReq ? '核准' : '儲存';
+  $('#fRemove')?.addEventListener('click', async () => {
+    if (!await confirmBox(`取消「${a.name}」的管理者資格？`, '取消資格', true)) return;
+    if (await cfgRun(() => FB.ops.removeAdmin(a.uid), '已取消')) { CF.form = null; history.back(); loadCfgRemote(); }
+  });
+}
 
 async function init() {
   const banner = $('#mockBanner');
