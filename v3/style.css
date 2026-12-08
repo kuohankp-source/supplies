@@ -378,3 +378,7 @@ table.ov.pk input[type=checkbox] { width: 22px; height: 22px; }
 .ctpos .nm small { display: block; color: var(--muted); }
 .ctpos .go { color: var(--primary); font-weight: 800; }
 #scanList li.zero { opacity: .55; }
+
+/* 取貨清單：倉庫有貨但門市不缺 */
+.pkextra { margin-top: 14px; border-top: 1px dashed var(--line, #ddd); padding-top: 10px; }
+.pkextra summary { cursor: pointer; font-weight: 600; color: var(--muted, #666); }

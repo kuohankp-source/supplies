@@ -1963,11 +1963,24 @@ function renderPick2() {
     const q = PK.stock[i.code] || 0, t = PK.transit[i.code] || 0, b = conf[i.code].base;
     return { code: i.code, q, t, b, need: Math.max(0, b - q - t), have: PK.src[i.code] || 0 };
   }).filter(r => r.need > 0);
+  // 撿貨地點有貨、但收貨地點不缺的品項（老闆 12-09 決定加）：預設不勾，店長自己決定要不要多補
+  const needSet = new Set(PK.rows.map(r => r.code));
+  PK.extra = PK.from ? (S.data?.items || []).filter(i => i.active && !needSet.has(i.code) && (PK.src[i.code] || 0) > 0).map(i => ({
+    code: i.code, q: PK.stock[i.code] || 0, t: PK.transit[i.code] || 0, b: conf[i.code]?.base || 0, need: 0, have: PK.src[i.code] || 0, extra: true
+  })) : [];
   // 預設只勾「撿貨地點有庫存」的品項，數量取 需補 與 現有 的較小值；要全部帶入請按「全選需補」
   if (!PK.sel) pkSelect('stock');
   const needTotal = PK.rows.reduce((a, r) => a + r.need, 0);
+  const extraHtml = !PK.extra.length ? '' : `
+      <details class="pkextra" ${PK.extraOpen ? 'open' : ''}>
+        <summary>${esc(storeName(PK.from))}有貨、${esc(storeName(PK.to))}不缺：${PK.extra.length} 項（可勾選多補）</summary>
+        <p class="muted small" style="margin:6px 0 8px">這些品項${esc(storeName(PK.to))}目前＋在途已經達到基準量（或沒設基準量）。勾選後預設帶入 1 件，可在出貨畫面再增減。</p>
+        <table class="ov pk"><thead><tr><th>帶入</th><th style="text-align:left">品項</th><th>目前</th><th>在途</th><th>基準</th><th>${esc(storeName(PK.from))}</th></tr></thead><tbody>` +
+        PK.extra.map(r => `<tr class="${PK.sel[r.code] ? 'on' : ''}" data-pkrow="${esc(r.code)}"><td><input type="checkbox" ${PK.sel[r.code] ? 'checked' : ''}></td>
+          <td class="nm">${esc(itemName(r.code))}<small>${esc(r.code)}</small></td><td>${r.q}</td><td>${r.t || '·'}</td><td>${r.b || '—'}</td>
+          <td><span class="qq">${r.have}</span></td></tr>`).join('') + '</tbody></table></details>';
   if (!PK.rows.length) {
-    $('#pkBody').innerHTML = '<div class="empty">不用補貨 👍</div>';
+    $('#pkBody').innerHTML = '<div class="empty">不用補貨 👍</div>' + extraHtml;
   } else {
     $('#pkBody').innerHTML = `
       <div class="pkbar">
@@ -1979,7 +1992,7 @@ function renderPick2() {
       <table class="ov pk"><thead><tr><th>帶入</th><th style="text-align:left">品項</th><th>目前</th><th>在途</th><th>基準</th><th>需補</th><th>${esc(storeName(PK.from))}</th></tr></thead><tbody>` +
       PK.rows.map(r => `<tr class="${PK.sel[r.code] ? 'on' : ''}" data-pkrow="${esc(r.code)}"><td><input type="checkbox" ${PK.sel[r.code] ? 'checked' : ''}></td>
         <td class="nm">${esc(itemName(r.code))}<small>${esc(r.code)}</small></td><td>${r.q}</td><td>${r.t || '·'}</td><td>${r.b}</td>
-        <td><b>${r.need}</b></td><td class="${r.have < r.need ? 'short' : ''}"><span class="qq">${r.have}</span></td></tr>`).join('') + '</tbody></table>';
+        <td><b>${r.need}</b></td><td class="${r.have < r.need ? 'short' : ''}"><span class="qq">${r.have}</span></td></tr>`).join('') + '</tbody></table>' + extraHtml;
   }
   pkTotals();
 }
@@ -2002,16 +2015,17 @@ $('#pkBody').addEventListener('click', e => {
   if (b) { pkSelect(b.dataset.pksel); renderPick2(); return; }
   const tr = e.target.closest('[data-pkrow]');
   if (!tr) return;
-  const r = PK.rows.find(x => x.code === tr.dataset.pkrow);
+  const r = [...PK.rows, ...(PK.extra || [])].find(x => x.code === tr.dataset.pkrow);
   if (!r) return;
   if (PK.sel[r.code]) delete PK.sel[r.code];
-  else PK.sel[r.code] = r.have > 0 ? Math.min(r.need, r.have) : r.need;
+  else PK.sel[r.code] = r.extra ? 1 : r.have > 0 ? Math.min(r.need, r.have) : r.need;
   tr.classList.toggle('on', !!PK.sel[r.code]);
   tr.querySelector('input').checked = !!PK.sel[r.code];
   pkTotals();
 });
+$('#pkBody').addEventListener('toggle', e => { if (e.target.matches('.pkextra')) PK.extraOpen = e.target.open; }, true);
 $('#pkGo').addEventListener('click', () => {
-  const preset = PK.rows.filter(r => PK.sel?.[r.code]).map(r => ({ code: r.code, qty: PK.sel[r.code] }));
+  const preset = [...PK.rows, ...(PK.extra || [])].filter(r => PK.sel?.[r.code]).map(r => ({ code: r.code, qty: PK.sel[r.code] }));
   if (!preset.length || !PK.from) return;
   show('scan', { mgr: { loc: PK.from, kind: '出貨', to: PK.to }, preset });
 });
