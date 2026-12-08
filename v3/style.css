@@ -331,3 +331,25 @@ dialog .row { justify-content: flex-end; }
 .danger-text { color: var(--danger); }
 #cfExtra .btn.block { margin-top: 12px; }
 #cfgQ { width: 100%; }
+
+/* C 階段：調撥 */
+.menu button { position: relative; }
+.badge { position: absolute; top: 8px; right: 10px; min-width: 22px; height: 22px; padding: 0 6px; border-radius: 11px; background: var(--danger); color: #fff; font-size: 13px; line-height: 22px; }
+.tag.出貨, .tag.進貨, .tag.調撥入庫 { background: #e0f2fe; color: #0e7490; }
+.tag.遺失 { background: #fde2e1; color: var(--danger); }
+.shcard { cursor: pointer; }
+.shcard .route { font-size: 17px; font-weight: 800; }
+.shcard .meta { color: var(--muted); font-size: 13px; margin-top: 2px; }
+.shst { float: right; }
+.shst.在途 { background: var(--warn-bg); color: #7a4d00; }
+.shst.有差異, .shst.未結案 { background: #fde2e1; color: var(--danger); }
+.shst.已收貨, .shst.已結案 { background: var(--ok-bg); color: var(--in); }
+.sdrow { display: flex; align-items: center; gap: 8px; padding: 8px 0; border-bottom: 1px solid var(--line); }
+.sdrow .nm { flex: 1; }
+.sdrow .nm small { display: block; color: var(--muted); }
+.sdrow .n { min-width: 44px; text-align: right; font-weight: 800; }
+.sdrow input { width: 72px; text-align: center; }
+.sdrow .diff { color: var(--danger); font-weight: 800; }
+.csbtns { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+.csbtns .btn { margin: 0; flex: 1 1 40%; }
+table.ov td .transit { display: block; font-size: 12px; font-weight: 700; color: #0e7490; }

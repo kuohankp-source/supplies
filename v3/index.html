@@ -99,6 +99,16 @@
       </div>
     </section>
 
+    <!-- 門市收貨：選出貨單 -->
+    <section data-view="recvList" hidden>
+      <div class="viewhead">
+        <button class="back" data-back>← 返回</button>
+        <h2>入庫・選出貨單</h2>
+      </div>
+      <p class="muted small" style="margin:0 4px 10px">選一張要收貨的出貨單，再逐袋掃描。以實際收到的為準。</p>
+      <div id="rlBody"></div>
+    </section>
+
     <!-- 回收桶核對結果 -->
     <section data-view="recon" hidden>
       <div class="viewhead">
@@ -173,6 +183,10 @@
       </div>
       <div class="menu">
         <button id="admIn"><span class="ic">📥</span><span id="admInLabel">進貨</span></button>
+        <button id="admShip"><span class="ic">📤</span><span id="admShipLabel">出貨／調撥</span></button>
+        <button data-go="ships"><span class="ic">🚚</span>出貨單<span class="badge" id="admShipsN" hidden></span></button>
+        <button data-go="pick"><span class="ic">📋</span>取貨清單</button>
+        <button data-go="cases"><span class="ic">⚖️</span>差異案件<span class="badge" id="admCasesN" hidden></span></button>
         <button data-go="overview"><span class="ic">📦</span>庫存總覽・待補</button>
         <button data-go="history"><span class="ic">🔎</span>紀錄查詢</button>
         <button data-go="opening"><span class="ic">🚩</span>期初模式</button>
@@ -322,6 +336,63 @@
         <div class="t">共 <b id="lblTotal">0</b> 張</div>
         <button class="btn" id="lblPrint" disabled>列印</button>
       </div>
+    </section>
+
+    <!-- 出貨單 -->
+    <section data-view="ships" hidden>
+      <div class="viewhead">
+        <button class="back" data-go="admin">← 管理</button>
+        <h2>出貨單</h2>
+        <button class="link" id="shReload">重新整理</button>
+      </div>
+      <div id="shBody"></div>
+    </section>
+
+    <!-- 出貨單明細 -->
+    <section data-view="shipDetail" hidden>
+      <div class="viewhead">
+        <button class="back" data-back>← 返回</button>
+        <h2 id="sdTitle">出貨單</h2>
+      </div>
+      <div id="sdBody"></div>
+      <div class="totalbar" id="sdBar" hidden>
+        <button class="btn ghost danger-text" id="sdCancel">撤銷出貨單</button>
+        <button class="btn" id="sdRecv">確認入帳</button>
+      </div>
+    </section>
+
+    <!-- 取貨清單 -->
+    <section data-view="pick" hidden>
+      <div class="viewhead">
+        <button class="back" data-go="admin">← 管理</button>
+        <h2>取貨清單</h2>
+      </div>
+      <div class="card">
+        <div class="muted small" style="margin-bottom:6px">要補貨的地點</div>
+        <div class="seg wrap" id="pkTo"></div>
+        <div class="muted small" style="margin:10px 0 6px">從哪裡撿貨</div>
+        <select id="pkFrom"></select>
+        <p class="muted small" style="margin:8px 0 0">需補＝基準量 −（目前數量＋在途）。基準量 0 的品項不列入。</p>
+      </div>
+      <div class="card" id="pkBody"></div>
+      <div class="totalbar">
+        <div class="t">需補 <b id="pkTotal">0</b> 件</div>
+        <button class="btn" id="pkGo" disabled>帶入出貨</button>
+      </div>
+    </section>
+
+    <!-- 差異案件 -->
+    <section data-view="cases" hidden>
+      <div class="viewhead">
+        <button class="back" data-go="admin">← 管理</button>
+        <h2>差異案件</h2>
+        <button class="link" id="csReload">重新整理</button>
+      </div>
+      <div class="seg" id="csSeg" style="margin-bottom:10px">
+        <button data-m="open" class="on">未結案</button>
+        <button data-m="closed">最近結案</button>
+      </div>
+      <div id="csBody"></div>
     </section>
 
     <!-- 設定管理：清單 -->

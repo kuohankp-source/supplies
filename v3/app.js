@@ -297,7 +297,28 @@ function startListeners() {
     if (S.view === 'opening') renderOpening();
     if (S.view === 'admin') renderAdmin();
   }, onListenErr);
+  listenInbound();
 }
+
+// 送到本店、在途的出貨單（首頁「入庫」顯示幾張待收）
+S.inbound = [];
+function listenInbound() {
+  L.inbound?.();
+  delete L.inbound;
+  S.inbound = [];
+  const store = curStore();
+  if (!store) return;
+  L.inbound = F.onSnapshot(F.query(F.collection(FB.db, 'shipments'), F.where('to', '==', store), F.where('status', '==', '在途')), qs => {
+    S.inbound = qs.docs.map(shipFrom).sort((a, b) => a.at - b.at);
+    if (S.view === 'home') renderHome();
+    if (S.view === 'recvList') renderRecvList();
+  }, onListenErr);
+}
+function shipFrom(d) {
+  const x = d.data({ serverTimestamps: 'estimate' });
+  return { id: d.id, ...x, at: x.at?.toDate ? x.at.toDate() : new Date() };
+}
+function srcName(code) { return code === 'VENDOR' ? '廠商直送' : storeName(code); }
 let relistenAt = 0;
 function onListenErr(e) {
   const er = fbErr(e);
@@ -322,6 +343,7 @@ async function loadConfig(version) {
   if (S.view === 'home') renderHome();
   if (S.view === 'admin') renderAdmin();
   if (S.view === 'cfg') renderCfg();
+  if (S.device && !L.inbound && L.meta) listenInbound();
 }
 
 // 裝置資料（地點、名稱、角色）：管理者在「裝置管理」改了會跟著變。
@@ -336,8 +358,10 @@ async function refreshDevice() {
   }
   const d = s.data();
   if (!d || d.active === false || d.role === '停用') { resetDevice(); return; }
+  const moved = S.device.loc !== (d.loc || '');
   Object.assign(S.device, { loc: d.loc || '', name: d.name, role: d.role });
   save(KEY.device, S.device);
+  if (moved && L.meta) listenInbound();
   renderTopbar();
   if (S.view === 'home') renderHome();
 }
@@ -354,7 +378,7 @@ window.addEventListener('offline', renderNet);
 // ───────────────────────── 畫面切換 ─────────────────────────
 
 const CFG_VIEWS = ['cfg', 'cfgForm'];
-const ADMIN_VIEWS = ['admin', 'overview', 'history', 'opening', 'labels', 'anomaly', 'usage', ...CFG_VIEWS];
+const ADMIN_VIEWS = ['admin', 'overview', 'history', 'opening', 'labels', 'anomaly', 'usage', 'ships', 'shipDetail', 'pick', 'cases', ...CFG_VIEWS];
 const isAdminView = v => ADMIN_VIEWS.includes(v);
 const ENTER = {};
 const LEAVE = {};
@@ -380,10 +404,8 @@ document.addEventListener('click', e => {
   if (go) {
     const [v, arg] = go.dataset.go.split(':');
     if (go.hasAttribute('data-needstaff') && !S.staff) { toast('請先輸入人員代碼', 'err'); $('#staffInput')?.focus(); return; }
-    if (v === 'scan' && arg === '入庫' && !S.opening[curStore()]) {
-      toast('門市入庫要對出貨單，第三階段開放；目前只在「期初模式」使用', 'err');
-      return;
-    }
+    // 門市入庫：期初模式直接掃；平常要先選出貨單
+    if (v === 'scan' && arg === '入庫' && !S.opening[curStore()]) { show('recvList'); return; }
     show(v, { arg });
     return;
   }
@@ -489,7 +511,7 @@ function pendingCarts() {
     if (!k.startsWith(pre)) continue;
     const v = load(k);
     if (!v?.lines?.length) continue;
-    const kind = k.slice(pre.length).split('_')[0];
+    const kind = k.slice(pre.length).split('_')[0].split(':')[0];
     out.push({ kind, staff: v.staff, n: v.lines.length });
   }
   return out;
@@ -523,7 +545,8 @@ function renderHome() {
   }
   $$('[data-needstaff]').forEach(b => { b.disabled = !S.staff; });
   const opening = !!S.opening[curStore()];
-  $('#inSub').textContent = opening ? '期初：清點起始數量' : '對出貨單（第三階段）';
+  const nIn = S.inbound.length;
+  $('#inSub').textContent = opening ? '期初：清點起始數量' : nIn ? `${nIn} 張出貨單待收貨` : '對出貨單收貨';
   const pend = pendingCarts();
   $('#homePending').innerHTML = pend.length
     ? '<div class="banner warn">還沒送出：' + pend.map(p => `${esc(staffName(p.staff))} ${esc(p.kind)} ${p.n} 件`).join('、') +
@@ -563,6 +586,7 @@ $('#homePick').addEventListener('click', e => {
   if (!b) return;
   save('sup_opstore', b.dataset.opstore);
   S.rec.records = [];
+  if (S.device) listenInbound();
   renderHome();
   renderTopbar();
 });
@@ -570,27 +594,34 @@ $('#homePick').addEventListener('click', e => {
 // ───────────────────────── 入庫／取用／進貨 ─────────────────────────
 
 // 未送出的清單：門市依「店別＋類型＋人員」分開存，換人掃描不會蓋掉別人的
-function cartKey(kind, mgr, staff, store = curStore()) {
-  return mgr ? `${KEY.cart}_mgr_${mgr.loc}_${mgr.kind}_${mgr.to || ''}` : `${KEY.cart}_${store}_${kind}_${staff}`;
+function cartKey(kind, mgr, staff, store = curStore(), ship = null) {
+  return mgr ? `${KEY.cart}_mgr_${mgr.loc}_${mgr.kind}_${mgr.to || ''}` : `${KEY.cart}_${store}_${kind}${ship ? ':' + ship : ''}_${staff}`;
 }
+const isChkKind = k => k === '核對' || k === '收貨';   // 用「清單＋劃線」的掃描
 
 function saveCart() {
   const sc = S.scan;
   if (!sc) return;
-  const k = cartKey(sc.kind, sc.mgr, sc.staff, sc.store);
+  const k = cartKey(sc.kind, sc.mgr, sc.staff, sc.store, sc.ship?.id);
   if (sc.lines.length || sc.counted != null) save(k, { batchId: sc.batchId, lines: sc.lines, staff: sc.staff, last: sc.last, counted: sc.counted ?? null });
   else save(k, null);
 }
 
 // 這一批實際寫入的類型：期初模式開啟時，門市入庫／倉庫進貨都記為「期初」
 function scanType(sc) {
-  if (sc.mgr) return S.opening[sc.mgr.loc] ? '期初' : '進貨';
+  if (sc.mgr) {
+    if (sc.mgr.kind === '出貨') return '出貨';
+    if (S.opening[sc.mgr.loc]) return '期初';
+    return isStoreLoc(sc.mgr.loc) ? '廠商直送' : '進貨';   // 門市不能直接進貨：建「廠商 → 門市」的出貨單，等店員掃描收貨
+  }
   if (sc.kind === '取用') return '取用';
+  if (sc.kind === '收貨') return '調撥入庫';
   return S.opening[sc.store] ? '期初' : '';
 }
 
 function mgrTitle(m) {
-  return `${storeName(m.loc)}・${S.opening[m.loc] ? '期初' : '進貨'}`;
+  if (m.kind === '出貨') return `${storeName(m.loc)} → ${storeName(m.to)}`;
+  return `${storeName(m.loc)}・${scanType({ mgr: m })}`;
 }
 
 // 管理者掃描時的「現有數量」：進入畫面時讀一次該地點庫存
@@ -608,13 +639,16 @@ ENTER.scan = opts => {
   // 管理者模式：opts.mgr = { loc, kind: '進貨' }
   const mgr = opts.mgr || (opts.arg ? null : S.scan?.mgr) || null;
   if (mgr && !S.admin) { show('adminLogin', { push: false }); return; }
-  const kind = mgr ? mgr.kind : (['取用', '入庫', '核對'].includes(opts.arg) ? opts.arg : S.scan?.kind || '取用');
+  const kind = mgr ? mgr.kind : (['取用', '入庫', '核對', '收貨'].includes(opts.arg) ? opts.arg : S.scan?.kind || '取用');
   if (!mgr && !S.staff) { show('home', { push: false }); return; }
+  const ship = kind === '收貨' ? (opts.ship || S.scan?.ship) : null;
+  if (kind === '收貨' && !ship) { show('home', { push: false }); return; }
   const who = mgr ? { code: S.admin.staff, name: S.admin.name } : S.staff;
-  const saved = load(cartKey(kind, mgr, who.code));
+  const saved = load(cartKey(kind, mgr, who.code, curStore(), ship?.id));
   S.scan = {
     kind,
     mgr,
+    ship,
     store: curStore(),
     staff: who.code,
     batchId: newBatchId(),
@@ -630,22 +664,38 @@ ENTER.scan = opts => {
     Object.assign(S.scan, { batchId: saved.batchId, lines: saved.lines || [], last: saved.last, counted: saved.counted ?? null });
     if (saved.lines?.length) toast(`已恢復上次未送出的 ${saved.lines.length} 件`);
   }
+  if (opts.preset?.length) {
+    // 從取貨清單帶入：預期數量直接放進清單，撿貨時可以再增減
+    S.scan.lines = [];
+    opts.preset.forEach(p => { for (let i = 0; i < p.qty; i++) S.scan.lines.push({ code: p.code, t: Date.now() }); });
+    S.scan.last = null;
+    saveCart();
+    toast(`已帶入取貨清單 ${S.scan.lines.length} 件，撿貨時可以再增減`);
+  }
   $('[data-view="scan"]').classList.toggle('needcount', kind === '核對' && S.scan.counted == null);
-  $('#scanList').classList.toggle('chk', kind === '核對');
+  $('#scanList').classList.toggle('chk', isChkKind(kind));
   if (kind === '核對') loadPend();
-  const plus = kind !== '取用';
+  if (kind === '收貨') {
+    // 出貨單上的每一件逐件展開，掃到就劃線
+    S.scan.pend = [];
+    Object.keys(ship.lines).sort().forEach(code => { for (let u = 0; u < ship.lines[code]; u++) S.scan.pend.push({ code }); });
+  }
+  const plus = kind !== '取用' && kind !== '出貨';
   const tone = kind === '核對' ? 'chk' : (plus ? 'in' : 'out');
   $('#scanHead').className = 'viewhead scanhead ' + tone;
-  $('#scanTitle').textContent = mgr ? mgrTitle(mgr) : (kind === '核對' ? '回收桶核對' : kind);
+  $('#scanTitle').textContent = mgr ? mgrTitle(mgr) : kind === '核對' ? '回收桶核對' : kind === '收貨' ? `收貨：${srcName(ship.from)}` : kind;
   $('#scanStaff').textContent = who.name;
   const type = scanType(S.scan);
   $('#scanOpening').innerHTML = type === '期初' ? '<div class="banner warn">期初模式：這批會記為「期初」</div>'
-    : kind === '取用' ? '<div class="banner info">請將掃描後的夾鏈袋放入暫存回收桶</div>' : '';
+    : kind === '取用' ? '<div class="banner info">請將掃描後的夾鏈袋放入暫存回收桶</div>'
+    : kind === '收貨' ? `<div class="banner info">逐袋掃描收到的備品，掃到的會劃線。以實際收到的為準。${ship.note ? '<br>備註：' + esc(ship.note) : ''}</div>`
+    : type === '廠商直送' ? '<div class="banner info">門市不直接進貨：送出後會建一張「廠商直送」的出貨單，等門市店員掃描收貨才入帳。</div>'
+    : kind === '出貨' ? '<div class="banner info">送出時會扣這裡的庫存，出貨單狀態為「在途」，收貨地點收貨後才入帳。</div>' : '';
   if (kind === '核對') renderCountStep();
   $('#scanSubmit').className = 'btn ' + tone;
-  $('#scanSubmit').textContent = kind === '核對' ? '掃描結束' : '送出';
+  $('#scanSubmit').textContent = kind === '核對' ? '掃描結束' : kind === '收貨' ? '收貨完成' : '送出';
   $('#scanPick').hidden = !mgr;
-  $('#scanListTitle').textContent = mgr ? '已加入' : kind === '核對' ? '待確認清單' : '已掃描';
+  $('#scanListTitle').textContent = mgr ? '已加入' : kind === '核對' ? '待確認清單' : kind === '收貨' ? '出貨單清單' : '已掃描';
   if (mgr) {
     $('#pickHint').textContent = '選類別後按＋加入；也可以直接掃條碼。';
     const cats = sortedCategories(pickSource());
@@ -675,7 +725,7 @@ function renderScanCard() {
     box.innerHTML = `
       <div class="scancard dupe">
         <div class="nm">${esc(c.item.name)}</div>
-        <div class="msg">這袋沒有對應的取用紀錄。如果是同一袋重複掃到，請按「取消」；如果真的是另一袋，請按「確認多一袋」。</div>
+        <div class="msg">${S.scan.kind === '收貨' ? '這袋不在出貨單上（或這一項已經全部劃線）' : '這袋沒有對應的取用紀錄'}。如果是同一袋重複掃到，請按「取消」；如果真的是另一袋，請按「確認多一袋」。</div>
         <div class="row" style="margin-top:10px">
           <button class="btn ghost grow" id="extraNo" style="margin-top:0">取消</button>
           <button class="btn grow" id="extraYes" style="margin-top:0">確認多一袋</button></div>
@@ -691,7 +741,7 @@ function renderScanCard() {
     return;
   }
   const what = c.unit
-    ? `✓ 對到 ${esc(staffName(c.unit.staff))} ${esc(fmtTime(new Date(c.unit.at)).slice(5))} 的取用`
+    ? (c.unit.staff ? `✓ 對到 ${esc(staffName(c.unit.staff))} ${esc(fmtTime(new Date(c.unit.at)).slice(5))} 的取用` : '✓ 已劃掉出貨單上的一件')
     : `${esc(c.item.code)}・${esc(c.item.category)}　已加入 1 件`;
   box.innerHTML = `
     <div class="scancard ${c.dupe ? 'dupe' : 'ok'}">
@@ -816,16 +866,17 @@ function renderChkList() {
   if (sc.pend == null) { ul.innerHTML = '<li class="muted">讀取中…</li>'; return; }
   const st = chkState(sc);
   const total = st.units.length;
-  $('#scanListTitle').innerHTML = `待確認清單　<span class="muted small">已確認 ${st.done}／${total}</span>`;
+  const recv = sc.kind === '收貨';
+  $('#scanListTitle').innerHTML = `${recv ? '出貨單清單' : '待確認清單'}　<span class="muted small">已${recv ? '收到' : '確認'} ${st.done}／${total}</span>`;
   let html = total ? '' : '<li class="muted">沒有待確認的取用</li>';
   html += st.units.map(u => `
     <li class="chkrow ${u.done ? 'done' : ''}" data-code="${esc(u.code)}">
       <div class="ck">${u.done ? '✓' : ''}</div>
-      <div class="nm"><b>${esc(itemName(u.code))}</b><small>${esc(staffName(u.staff))}・${esc(fmtTime(new Date(u.at)).slice(5))}</small></div>
+      <div class="nm"><b>${esc(itemName(u.code))}</b><small>${u.staff ? `${esc(staffName(u.staff))}・${esc(fmtTime(new Date(u.at)).slice(5))}` : esc(u.code)}</small></div>
     </li>`).join('');
   const ex = Object.keys(st.extra);
   if (ex.length) {
-    html += '<li class="chkhead">多出的袋子（完成時補登）</li>' + ex.map(c => `
+    html += `<li class="chkhead">${recv ? '出貨單上沒有的（照實入帳，並通報店長）' : '多出的袋子（完成時補登）'}</li>` + ex.map(c => `
       <li class="chkrow extra">
         <div class="q">${st.extra[c]}</div>
         <div class="nm"><b>${esc(itemName(c))}</b><small>${esc(c)}</small></div>
@@ -835,14 +886,14 @@ function renderChkList() {
   ul.innerHTML = html;
   $('#scanTotal').textContent = sc.lines.length;
   $('#scanTotalPre').textContent = '已掃';
-  $('#scanTotalUnit').textContent = sc.counted != null ? `袋（數了 ${sc.counted} 袋）` : '袋';
-  $('#scanSubmit').disabled = sc.counted == null || sc.pend == null;
+  $('#scanTotalUnit').textContent = recv ? `件（出貨單 ${total} 件）` : sc.counted != null ? `袋（數了 ${sc.counted} 袋）` : '袋';
+  $('#scanSubmit').disabled = recv ? false : (sc.counted == null || sc.pend == null);
 }
 
 // 劃線清單上點已確認的一件 → 取消這一件
 $('#scanList').addEventListener('click', async e => {
   const li = e.target.closest('.chkrow.done');
-  if (!li || S.scan?.kind !== '核對') return;
+  if (!li || !isChkKind(S.scan?.kind)) return;
   const name = li.querySelector('b').textContent;
   if (!await confirmBox(`取消一件「${name}」的確認？\n（取消後要重新掃那一袋）`, '取消確認')) return;
   const code = li.dataset.code;
@@ -854,7 +905,7 @@ $('#scanList').addEventListener('click', async e => {
 });
 
 function renderScanList() {
-  if (S.scan.kind === '核對') { renderChkList(); return; }
+  if (isChkKind(S.scan.kind)) { renderChkList(); return; }
   $('#scanTotalUnit').textContent = '件';
   $('#scanTotalPre').textContent = '共';
   const groups = groupLines(S.scan.lines).reverse();
@@ -945,8 +996,8 @@ function handleCode(raw, source) {
     return;
   }
   const dupe = S.scan.last === code;
-  if (S.scan.kind === '核對') {
-    if (S.scan.counted == null) { SND.err(); toast('請先輸入回收桶裡有幾袋', 'err'); return; }
+  if (isChkKind(S.scan.kind)) {
+    if (S.scan.kind === '核對' && S.scan.counted == null) { SND.err(); toast('請先輸入回收桶裡有幾袋', 'err'); return; }
     if (S.scan.pend == null) { toast('清單讀取中，請稍候', 'err'); return; }
     const st = chkState();
     const unit = st.units.find(u => u.code === code && !u.done);
@@ -1025,32 +1076,43 @@ $('#scanSubmit').addEventListener('click', async () => {
     startRecon();
     return;
   }
+  if (sc.kind === '收貨') { submitReceive(); return; }
   if (!sc.lines.length) return;
   const type = scanType(sc);
-  if (!type) return toast('期初模式已關閉；門市入庫要對出貨單（第三階段開放）', 'err');
+  if (!type) { toast('期初模式已關閉；門市入庫請選出貨單', 'err'); show('recvList'); return; }
   const lines = groupLines(sc.lines);
   const total = sc.lines.length;
   const loc = sc.mgr ? sc.mgr.loc : sc.store;
-  const label = sc.mgr ? `${storeName(loc)}・${type}` : (type === '期初' ? '期初入庫' : type);
+  const label = sc.mgr ? mgrTitle(sc.mgr) + (type === '出貨' ? '・出貨' : '') : (type === '期初' ? '期初入庫' : type);
+  // 出貨超過出貨方目前庫存：警告但不擋
+  const over = type === '出貨' ? lines.filter(l => l.qty > (MG.stock[l.code] || 0)) : [];
   const ok = await confirmBox(`確定送出「${label}」共 ${total} 件？\n\n` +
-    lines.map(l => `${itemName(l.code)} × ${l.qty}`).join('\n'), '送出');
+    lines.map(l => `${itemName(l.code)} × ${l.qty}`).join('\n') +
+    (over.length ? '\n\n⚠ 超過目前庫存：\n' + over.map(l => `${itemName(l.code)}（現有 ${MG.stock[l.code] || 0}）`).join('\n') : '') +
+    (type === '出貨' || type === '廠商直送' ? `\n\n送出後出貨單為「在途」，${storeName(type === '出貨' ? sc.mgr.to : loc)}收貨後才入帳。` : ''), '送出');
   if (!ok) return;
   const done = busy('送出中…');
   try {
     const sign = type === '取用' ? -1 : 1;
-    const r = await FB.ops.submit({
-      uid: uid(), device: S.device, batchId: sc.batchId, loc, staff: sc.staff, type,
-      lines: lines.map(l => ({ code: l.code, qty: sign * l.qty }))
-    });
+    const r = type === '出貨' || type === '廠商直送'
+      ? await FB.ops.ship({
+          uid: uid(), device: S.device, batchId: sc.batchId, staff: sc.staff,
+          from: type === '出貨' ? loc : 'VENDOR', to: type === '出貨' ? sc.mgr.to : loc, lines
+        })
+      : await FB.ops.submit({
+          uid: uid(), device: S.device, batchId: sc.batchId, loc, staff: sc.staff, type,
+          lines: lines.map(l => ({ code: l.code, qty: sign * l.qty }))
+        });
     if (sc.mgr) touchAdmin();
     sc.lines = [];
     sc.last = null;
     save(cartKey(sc.kind, sc.mgr, sc.staff, sc.store), null);
     SND.done();
-    $('#doneTitle').textContent = `${type}完成，共 ${total} 件` + (r.dup ? '（先前已送出）' : '');
+    $('#doneTitle').textContent = (type === '出貨' || type === '廠商直送' ? `已建立出貨單，共 ${total} 件` : `${type}完成，共 ${total} 件`) + (r.dup ? '（先前已送出）' : '');
     $('#doneList').innerHTML = lines.map(x =>
       `<li><div class="q">${x.qty}</div><div class="nm"><b>${esc(itemName(x.code))}</b><small>${esc(x.code)}</small></div></li>`).join('') +
-      (type === '取用' ? '<li class="muted">請將掃描後的夾鏈袋放入暫存回收桶</li>' : '');
+      (type === '取用' ? '<li class="muted">請將掃描後的夾鏈袋放入暫存回收桶</li>' : '') +
+      (type === '出貨' || type === '廠商直送' ? `<li class="muted">狀態：在途，等${esc(storeName(type === '出貨' ? sc.mgr.to : loc))}收貨</li>` : '');
     S.lastKind = sc.kind;
     S.lastMgr = sc.mgr;
     $('#doneAgain').hidden = false;
@@ -1065,6 +1127,79 @@ $('#scanSubmit').addEventListener('click', async () => {
 });
 
 $('#doneAgain').addEventListener('click', () => show('scan', S.lastMgr ? { mgr: S.lastMgr } : { arg: S.lastKind }));
+
+// ── 門市收貨：選出貨單 → 逐袋掃描劃線 → 收貨完成 ──
+ENTER.recvList = () => {
+  if (!S.staff) { show('home', { push: false }); return; }
+  renderRecvList();
+};
+function renderRecvList() {
+  const list = S.inbound;
+  $('#rlBody').innerHTML = list.length ? list.map(sh => `
+    <div class="card shcard" data-recv="${esc(sh.id)}">
+      <span class="tag shst 在途">在途</span>
+      <div class="route">${esc(srcName(sh.from))} → ${esc(storeName(sh.to))}</div>
+      <div class="meta">${esc(fmtTime(sh.at))}・${Object.keys(sh.lines).length} 項 ${sh.n} 件${sh.note ? '・' + esc(sh.note) : ''}</div>
+    </div>`).join('')
+    : '<div class="card empty">目前沒有要收貨的出貨單。<br><span class="small">管理者出貨後，這裡會自動出現。</span></div>';
+}
+$('#rlBody').addEventListener('click', e => {
+  const c = e.target.closest('[data-recv]');
+  if (!c) return;
+  const sh = S.inbound.find(x => x.id === c.dataset.recv);
+  if (sh) show('scan', { arg: '收貨', ship: sh });
+});
+
+function recvNotify(store, staff) {
+  return (diffs, sh) => `【收貨差異】${storeName(store)}　收貨人：${staffName(staff)}\n出貨單：${srcName(sh.from)} → ${storeName(sh.to)}（${fmtTime(sh.at?.toDate ? sh.at.toDate() : new Date()).slice(5)}）\n` +
+    diffs.map(d => `${d.source}：${itemName(d.code)} ×${d.qty}`).join('\n');
+}
+
+async function submitReceive() {
+  const sc = S.scan;
+  if (sc.state === 'confirm') nextScan();
+  const recv = {};
+  sc.lines.forEach(l => { recv[l.code] = (recv[l.code] || 0) + 1; });
+  const diffs = FB.ops.shipDiffs(sc.ship.lines, recv);
+  const short = diffs.filter(d => d.source === '短收'), over = diffs.filter(d => d.source === '多收');
+  if (short.length) {
+    const v = await chooseBox(`還有 ${short.reduce((a, d) => a + d.qty, 0)} 件沒掃到：\n` + short.map(d => `${itemName(d.code)} ×${d.qty}`).join('\n') +
+      '\n\n找到了請繼續掃。確實沒收到的話，系統會開差異案件，晚上通報店長。',
+      [{ value: 'scan', label: '找到了，繼續掃' }, { value: 'go', label: '確實沒收到，送出' }]);
+    if (v !== 'go') return;
+  }
+  const total = sc.lines.length;
+  const ok = await confirmBox(`確定收貨？共收到 ${total} 件\n\n` +
+    Object.keys(recv).sort().map(c => `${itemName(c)} × ${recv[c]}`).join('\n') +
+    (diffs.length ? '\n\n和出貨單不同（會開差異案件）：\n' + diffs.map(d => `${d.source} ${itemName(d.code)} ×${d.qty}`).join('\n') : ''), '收貨完成');
+  if (!ok) return;
+  const done = busy('送出中…');
+  try {
+    const r = await FB.ops.receive({ uid: uid(), device: S.device, batchId: sc.batchId, shipId: sc.ship.id, staff: sc.staff, recv, notify: recvNotify(sc.store, sc.staff) });
+    sc.lines = [];
+    sc.last = null;
+    save(cartKey(sc.kind, null, sc.staff, sc.store, sc.ship.id), null);
+    SND.done();
+    $('#doneTitle').textContent = `收貨完成，共 ${total} 件` + (r.dup ? '（先前已送出）' : '');
+    $('#doneList').innerHTML = Object.keys(recv).sort().map(c =>
+      `<li><div class="q">${recv[c]}</div><div class="nm"><b>${esc(itemName(c))}</b><small>${esc(c)}</small></div></li>`).join('') +
+      (r.diffs?.length ? `<li class="muted">和出貨單不同：${r.diffs.map(d => `${d.source} ${esc(itemName(d.code))} ×${d.qty}`).join('、')}（已開差異案件）</li>` : '');
+    $('#doneAgain').hidden = true;
+    $('#doneHome').dataset.go = 'home';
+    $('#doneHome').textContent = '回首頁';
+    show('done', { push: false });
+    history.replaceState({ view: 'home' }, '', '');
+  } catch (e) {
+    if (e.code === 'changed') {
+      save(cartKey(sc.kind, null, sc.staff, sc.store, sc.ship.id), null);
+      toast(e.message, 'err');
+      show('home');
+      return;
+    }
+    const er = fbErr(e);
+    toast(er.code === 'network' ? '送出失敗，資料還在，請再按一次「收貨完成」' : er.message, 'err');
+  } finally { done(); }
+}
 
 // 鏡頭
 const cam = { stream: null, detect: null, timer: null, running: false };
@@ -1365,7 +1500,8 @@ function recFrom(d) {
   const at = x.at?.toDate ? x.at.toDate() : new Date();
   return {
     id: d.id, at, time: fmtTime(at), ymd: x.ymd, store: x.loc, staff: x.staff, code: x.code, qty: x.qty,
-    type: x.type, resp: x.resp, note: x.note, check: x.check, reversed: !!x.reversedBy, devName: x.devName
+    type: x.type, resp: x.resp, note: x.note, check: x.check, reversed: !!x.reversedBy, devName: x.devName,
+    ship: x.ship || null, caseId: x.caseId || null
   };
 }
 
@@ -1404,7 +1540,7 @@ async function loadRecords() {
 
 // 店員只能沖銷自己今天、還沒核對的紀錄；管理者可以沖銷任何一筆
 function canReverse(x) {
-  if (x.type === '沖銷' || x.reversed) return false;
+  if (x.type === '沖銷' || x.reversed || x.type === '出貨' || x.type === '調撥入庫' || x.type === '遺失') return false;
   if (S.admin) return true;
   return !!S.staff && x.staff === S.staff.code && x.ymd === FB.ops.ymd() && (x.check === '未核對' || x.check == null);
 }
@@ -1559,7 +1695,22 @@ function renderAdmin() {
   const l = locations().find(x => x.code === cur);
   $('#admLocInfo').innerHTML = l ? `${esc(l.code)}・${esc(l.type)}${l.note ? '・' + esc(l.note) : ''}` +
     (S.opening[cur] ? '　<b style="color:var(--danger)">期初模式開啟中</b>' : '') : '';
-  $('#admInLabel').textContent = `${storeName(cur)}・${S.opening[cur] ? '期初' : '進貨'}`;
+  $('#admInLabel').textContent = `${storeName(cur)}・${scanType({ mgr: { loc: cur, kind: '進貨' } })}`;
+  $('#admShipLabel').textContent = `從${storeName(cur)}出貨`;
+  adminBadges();
+}
+
+// 管理首頁的待處理數字（用計數查詢，每次只算 1 次讀取）
+async function adminBadges() {
+  const set = (id, n) => { const el = $(id); el.hidden = !n; el.textContent = n; };
+  try {
+    const [a, b] = await Promise.all([
+      F.getCountFromServer(F.query(F.collection(FB.db, 'shipments'), F.where('status', '==', '在途'))),
+      F.getCountFromServer(F.query(F.collection(FB.db, 'cases'), F.where('status', '==', '未結案')))
+    ]);
+    set('#admShipsN', a.data().count);
+    set('#admCasesN', b.data().count);
+  } catch (e) { /* 只是提示數字 */ }
 }
 ENTER.admin = renderAdmin;
 $('#admLocs').addEventListener('click', e => {
@@ -1570,8 +1721,280 @@ $('#admLocs').addEventListener('click', e => {
 });
 $('#admIn').addEventListener('click', () => show('scan', { mgr: { loc: admLoc(), kind: '進貨' } }));
 
+// 出貨／調撥：先選收貨地點（七個地點都可以互相調撥）
+async function chooseDest(from) {
+  const opts = activeLocations().filter(l => l.code !== from).map(l => ({ value: l.code, label: `${l.name}（${l.type}）` }));
+  return chooseBox(`從「${storeName(from)}」出貨到哪裡？`, opts);
+}
+$('#admShip').addEventListener('click', async () => {
+  const from = admLoc();
+  const to = await chooseDest(from);
+  if (to) show('scan', { mgr: { loc: from, kind: '出貨', to } });
+});
+
+// ───────── 出貨單 ─────────
+const SH = { list: [], cur: null };
+const SHIP_DAYS = 14;
+ENTER.ships = loadShips;
+$('#shReload').addEventListener('click', loadShips);
+async function loadShips() {
+  $('#shBody').innerHTML = '<div class="empty">載入中…</div>';
+  try {
+    const since = F.Timestamp.fromMillis(Date.now() - SHIP_DAYS * 86400000);
+    const [a, b] = await Promise.all([
+      F.getDocs(F.query(F.collection(FB.db, 'shipments'), F.where('status', '==', '在途'))),
+      F.getDocs(F.query(F.collection(FB.db, 'shipments'), F.where('at', '>=', since), F.orderBy('at', 'desc')))
+    ]);
+    touchAdmin();
+    const m = new Map();
+    [...a.docs, ...b.docs].forEach(d => m.set(d.id, shipFrom(d)));
+    SH.list = [...m.values()].sort((x, y) => y.at - x.at);
+    renderShips();
+  } catch (e) {
+    $('#shBody').innerHTML = `<div class="empty">${esc(fbErr(e).message)}</div>`;
+  }
+}
+function shipCard(sh) {
+  const days = Math.floor((Date.now() - sh.at) / 86400000);
+  return `<div class="card shcard" data-ship="${esc(sh.id)}">
+    <span class="tag shst ${esc(sh.status)}">${esc(sh.status)}</span>
+    <div class="route">${esc(srcName(sh.from))} → ${esc(storeName(sh.to))}</div>
+    <div class="meta">${esc(fmtTime(sh.at))}・${Object.keys(sh.lines).length} 項 ${sh.n} 件${sh.status === '在途' && days >= 2 ? `・<b class="danger-text">已在途 ${days} 天</b>` : ''}${sh.note ? '・' + esc(sh.note) : ''}</div>
+  </div>`;
+}
+function renderShips() {
+  const open = SH.list.filter(x => x.status === '在途'), rest = SH.list.filter(x => x.status !== '在途');
+  $('#shBody').innerHTML =
+    `<h3 style="margin:4px">在途 ${open.length} 張</h3>` + (open.map(shipCard).join('') || '<div class="card empty">沒有在途的出貨單</div>') +
+    `<h3 style="margin:14px 4px 4px">最近 ${SHIP_DAYS} 天</h3>` + (rest.map(shipCard).join('') || '<div class="card empty">沒有</div>');
+}
+$('#shBody').addEventListener('click', e => {
+  const c = e.target.closest('[data-ship]');
+  if (c) show('shipDetail', { id: c.dataset.ship });
+});
+
+ENTER.shipDetail = opts => {
+  const sh = SH.list.find(x => x.id === opts.id) || SH.cur;
+  if (!sh) { show('ships', { push: false }); return; }
+  SH.cur = sh;
+  SH.batch = newBatchId();
+  renderShipDetail();
+};
+function renderShipDetail() {
+  const sh = SH.cur;
+  const wh = !isStoreLoc(sh.to);
+  const canRecv = sh.status === '在途' && wh;       // 倉庫收貨：管理者確認實收，不用掃描
+  $('#sdTitle').textContent = `${srcName(sh.from)} → ${storeName(sh.to)}`;
+  const codes = [...new Set([...Object.keys(sh.lines), ...Object.keys(sh.recv || {})])].sort();
+  let html = `<div class="card"><span class="tag shst ${esc(sh.status)}">${esc(sh.status)}</span>
+    <div class="small">建立：${esc(fmtTime(sh.at))}・${esc(staffName(sh.staff))}</div>
+    ${sh.recvAt ? `<div class="small">收貨：${esc(fmtTime(sh.recvAt.toDate ? sh.recvAt.toDate() : new Date()))}・${esc(staffName(sh.recvStaff))}</div>` : ''}
+    ${sh.cancelAt ? `<div class="small">已撤銷：${esc(fmtTime(sh.cancelAt.toDate ? sh.cancelAt.toDate() : new Date()))}</div>` : ''}
+    ${sh.note ? `<div class="small">備註：${esc(sh.note)}</div>` : ''}</div>`;
+  html += '<div class="card"><div class="sdrow muted small"><div class="nm">品項</div><div class="n">出貨</div><div class="n">' + (canRecv ? '實收' : sh.recv ? '實收' : '') + '</div></div>' +
+    codes.map(c => {
+      const out = sh.lines[c] || 0;
+      const got = sh.recv ? (sh.recv[c] || 0) : null;
+      const last = canRecv ? `<input type="number" min="0" step="1" inputmode="numeric" data-rq="${esc(c)}" value="${out}">`
+        : got == null ? '' : `<div class="n ${got !== out ? 'diff' : ''}">${got}</div>`;
+      return `<div class="sdrow"><div class="nm"><b>${esc(itemName(c))}</b><small>${esc(c)}</small></div><div class="n">${out || '·'}</div>${last}</div>`;
+    }).join('') + '</div>';
+  if (sh.status === '在途' && !wh) html += '<div class="banner info">收貨地點是門市：等門市店員在「入庫」掃描收貨。</div>';
+  if (canRecv) html += '<p class="muted small">倉庫收貨不用掃描：逐項核對實收數量（預設＝出貨數量），有不同時會開差異案件。</p>';
+  $('#sdBody').innerHTML = html;
+  $('#sdBar').hidden = sh.status !== '在途';
+  $('#sdRecv').hidden = !canRecv;
+}
+$('#sdCancel').addEventListener('click', async () => {
+  const sh = SH.cur;
+  const back = sh.from === 'VENDOR' ? '' : `，${storeName(sh.from)}的庫存會加回`;
+  if (!await confirmBox(`撤銷這張出貨單？\n${srcName(sh.from)} → ${storeName(sh.to)}　${sh.n} 件\n\n撤銷後門市就不能收貨${back}。`, '撤銷', true)) return;
+  const done = busy('撤銷中…');
+  try {
+    await FB.ops.cancelShipment({ uid: uid(), device: S.device, batchId: SH.batch, shipId: sh.id, staff: S.admin.staff });
+    touchAdmin();
+    toast('已撤銷', 'ok');
+    history.back();
+    loadShips();
+  } catch (e) { toast(e.code === 'changed' ? e.message : fbErr(e).message, 'err'); } finally { done(); }
+});
+$('#sdRecv').addEventListener('click', async () => {
+  const sh = SH.cur;
+  const recv = {};
+  for (const inp of $$('#sdBody [data-rq]')) {
+    const v = inp.value.trim();
+    if (!/^\d+$/.test(v)) return toast('實收數量要是 0 以上的整數', 'err');
+    if (+v) recv[inp.dataset.rq] = +v;
+  }
+  const diffs = FB.ops.shipDiffs(sh.lines, recv);
+  if (!await confirmBox(`確認入帳到「${storeName(sh.to)}」？` +
+    (diffs.length ? '\n\n和出貨單不同（會開差異案件）：\n' + diffs.map(d => `${d.source} ${itemName(d.code)} ×${d.qty}`).join('\n') : '\n\n實收和出貨單一致。'), '確認入帳')) return;
+  const done = busy('入帳中…');
+  try {
+    await FB.ops.receive({ uid: uid(), device: S.device, batchId: SH.batch, shipId: sh.id, staff: S.admin.staff, recv, notify: recvNotify(sh.to, S.admin.staff) });
+    touchAdmin();
+    toast('已入帳', 'ok');
+    history.back();
+    loadShips();
+  } catch (e) { toast(e.code === 'changed' ? e.message : fbErr(e).message, 'err'); } finally { done(); }
+});
+
+// ───────── 取貨清單：目前數量＋在途 < 基準量 ─────────
+const PK = { to: '', from: '', stock: {}, src: {}, transit: {}, rows: [] };
+ENTER.pick = () => {
+  const withBase = activeLocations().filter(l => Object.values(S.data?.locItems?.[l.code] || {}).some(c => c.base > 0));
+  if (!withBase.some(l => l.code === PK.to)) PK.to = withBase.find(l => isStoreLoc(l.code))?.code || withBase[0]?.code || '';
+  $('#pkTo').innerHTML = withBase.map(l => `<button data-pkto="${esc(l.code)}" class="${l.code === PK.to ? 'on' : ''}">${esc(l.name)}</button>`).join('') ||
+    '<span class="muted small">還沒有地點設定基準量</span>';
+  pickDefaultFrom();
+  loadPick();
+};
+function pickDefaultFrom() {
+  const locs = activeLocations().filter(l => l.code !== PK.to);
+  // 預設從該店的子倉庫撿貨；沒有就主倉庫
+  const sub = locs.find(l => l.type === '子倉庫' && l.store === PK.to);
+  const main = locs.find(l => l.type === '主倉庫');
+  if (!locs.some(l => l.code === PK.from) || PK.autoFrom) { PK.from = (sub || main || locs[0])?.code || ''; PK.autoFrom = true; }
+  $('#pkFrom').innerHTML = locs.map(l => `<option value="${esc(l.code)}" ${l.code === PK.from ? 'selected' : ''}>${esc(l.name)}（${esc(l.type)}）</option>`).join('');
+}
+$('#pkTo').addEventListener('click', e => {
+  const b = e.target.closest('[data-pkto]');
+  if (!b) return;
+  PK.to = b.dataset.pkto;
+  PK.autoFrom = true;
+  ENTER.pick();
+});
+$('#pkFrom').addEventListener('change', e => { PK.from = e.target.value; PK.autoFrom = false; loadPick(); });
+async function loadPick() {
+  $('#pkBody').innerHTML = '<div class="empty">計算中…</div>';
+  if (!PK.to) { $('#pkBody').innerHTML = '<div class="empty">沒有資料</div>'; return; }
+  try {
+    const [st, src, tr] = await Promise.all([
+      F.getDoc(dref('stock', PK.to)), PK.from ? F.getDoc(dref('stock', PK.from)) : null,
+      F.getDocs(F.query(F.collection(FB.db, 'shipments'), F.where('to', '==', PK.to), F.where('status', '==', '在途')))
+    ]);
+    touchAdmin();
+    PK.stock = st.data()?.q || {};
+    PK.src = src?.data()?.q || {};
+    PK.transit = {};
+    tr.docs.forEach(d => Object.entries(d.data().lines || {}).forEach(([c, n]) => { PK.transit[c] = (PK.transit[c] || 0) + n; }));
+    renderPick2();
+  } catch (e) {
+    $('#pkBody').innerHTML = `<div class="empty">${esc(fbErr(e).message)}</div>`;
+  }
+}
+function renderPick2() {
+  const conf = S.data?.locItems?.[PK.to] || {};
+  PK.rows = (S.data?.items || []).filter(i => i.active && conf[i.code]?.base > 0).map(i => {
+    const q = PK.stock[i.code] || 0, t = PK.transit[i.code] || 0, b = conf[i.code].base;
+    return { code: i.code, q, t, b, need: Math.max(0, b - q - t), have: PK.src[i.code] || 0 };
+  }).filter(r => r.need > 0);
+  const total = PK.rows.reduce((a, r) => a + r.need, 0);
+  $('#pkTotal').textContent = total;
+  $('#pkGo').disabled = !total || !PK.from;
+  $('#pkBody').innerHTML = PK.rows.length
+    ? `<table class="ov"><thead><tr><th style="text-align:left">品項</th><th>目前</th><th>在途</th><th>基準</th><th>需補</th><th>${esc(storeName(PK.from))}</th></tr></thead><tbody>` +
+      PK.rows.map(r => `<tr><td class="nm">${esc(itemName(r.code))}<small>${esc(r.code)}</small></td><td>${r.q}</td><td>${r.t || '·'}</td><td>${r.b}</td>
+        <td><b>${r.need}</b></td><td class="${r.have < r.need ? 'short' : ''}"><span class="qq">${r.have}</span></td></tr>`).join('') + '</tbody></table>'
+    : '<div class="empty">不用補貨 👍</div>';
+}
+$('#pkGo').addEventListener('click', () => {
+  if (!PK.rows.length || !PK.from) return;
+  show('scan', { mgr: { loc: PK.from, kind: '出貨', to: PK.to }, preset: PK.rows.map(r => ({ code: r.code, qty: r.need })) });
+});
+
+// ───────── 差異案件：短收、多收、袋子不見 → 管理者結案 ─────────
+const CS = { mode: 'open', list: [] };
+ENTER.cases = loadCases;
+$('#csReload').addEventListener('click', loadCases);
+$('#csSeg').addEventListener('click', e => {
+  const b = e.target.closest('[data-m]');
+  if (!b) return;
+  CS.mode = b.dataset.m;
+  $$('#csSeg button').forEach(x => x.classList.toggle('on', x === b));
+  loadCases();
+});
+function caseFrom(d) {
+  const x = d.data({ serverTimestamps: 'estimate' });
+  const t = v => v?.toDate ? v.toDate() : null;
+  return { id: d.id, ...x, at: t(x.at) || new Date(), closeAt: t(x.closeAt) };
+}
+async function loadCases() {
+  $('#csBody').innerHTML = '<div class="empty">載入中…</div>';
+  try {
+    const q = CS.mode === 'open'
+      ? F.query(F.collection(FB.db, 'cases'), F.where('status', '==', '未結案'))
+      : F.query(F.collection(FB.db, 'cases'), F.where('status', '==', '已結案'), F.where('at', '>=', F.Timestamp.fromMillis(Date.now() - 60 * 86400000)));
+    const qs = await F.getDocs(q);
+    touchAdmin();
+    CS.list = qs.docs.map(caseFrom).sort((a, b) => b.at - a.at);
+    renderCases();
+  } catch (e) {
+    $('#csBody').innerHTML = `<div class="empty">${esc(fbErr(e).message)}</div>`;
+  }
+}
+// 每種案件可以用的結案方式
+function caseMethods(c) {
+  const ms = [];
+  if (c.source === '短收') {
+    if (c.from && c.from !== 'VENDOR') ms.push({ m: '沖銷', label: '出貨時多記了', hint: `${storeName(c.from)}的出貨紀錄沖銷，庫存加回` });
+    ms.push({ m: '校正', label: '後來找到了', hint: '在找到的地點加回', loc: c.loc, qty: c.qty });
+    ms.push({ m: '遺失', label: '確定遺失', hint: '只留紀錄，庫存不動' });
+  } else if (c.source === '多收') {
+    if (c.from && c.from !== 'VENDOR') ms.push({ m: '校正', label: '出貨方少記了', hint: `${storeName(c.from)}扣掉多送的`, loc: c.from, qty: -c.qty });
+    ms.push({ m: '不調整', label: c.from === 'VENDOR' ? '廠商多送，收下' : '不調整', hint: '只結案，庫存不動' });
+  } else {
+    ms.push({ m: '校正', label: '找到了，沒用過', hint: '加回門市庫存', loc: c.loc, qty: c.qty });
+    ms.push({ m: '遺失', label: '確定遺失', hint: '只留紀錄，庫存不動' });
+  }
+  return ms;
+}
+function renderCases() {
+  if (!CS.list.length) { $('#csBody').innerHTML = `<div class="card empty">${CS.mode === 'open' ? '沒有未結案的案件 👍' : '最近 60 天沒有結案的案件'}</div>`; return; }
+  $('#csBody').innerHTML = CS.list.map(c => {
+    const who = c.source === '袋子不見' ? `${staffName(c.refStaff)} 取用、${staffName(c.staff)} 核對` : `${staffName(c.staff)} 收貨`;
+    const route = c.ship ? `${srcName(c.from)} → ${storeName(c.loc)}` : storeName(c.loc);
+    return `<div class="card">
+      <span class="tag shst ${esc(c.status)}">${esc(c.status)}</span>
+      <div class="route" style="font-weight:800;font-size:17px">${esc(c.source)}：${esc(itemName(c.code))} ×${c.qty}</div>
+      <div class="muted small">${esc(route)}・${esc(fmtTime(c.at))}・${esc(who)}</div>
+      ${c.status === '已結案'
+        ? `<div class="small" style="margin-top:6px">結案：<b>${esc(c.closeMethod)}</b>${c.closeQty ? `（${esc(storeName(c.closeLoc))} ${c.closeQty > 0 ? '+' : ''}${c.closeQty}）` : ''}・${esc(staffName(c.closeStaff))}${c.closeAt ? '・' + esc(fmtTime(c.closeAt).slice(5)) : ''}${c.closeNote ? '・' + esc(c.closeNote) : ''}</div>`
+        : `<div class="csbtns">${caseMethods(c).map((x, i) => `<button class="btn ghost" data-case="${esc(c.id)}" data-mi="${i}">${esc(x.label)}<br><small class="muted">${esc(x.m)}</small></button>`).join('')}</div>`}
+    </div>`;
+  }).join('');
+}
+$('#csBody').addEventListener('click', e => {
+  const b = e.target.closest('[data-case]');
+  if (!b) return;
+  const c = CS.list.find(x => x.id === b.dataset.case);
+  const m = caseMethods(c)[+b.dataset.mi];
+  openCaseForm(c, m);
+});
+function openCaseForm(c, m) {
+  const locOpts = activeLocations().map(l => opt(l.code, l.name, m.loc)).join('');
+  openForm({
+    title: `結案：${m.label}`,
+    html: `<div><b>${esc(c.source)}：${esc(itemName(c.code))} ×${c.qty}</b><div class="muted small">${esc(m.hint)}</div></div>` +
+      (m.m === '沖銷' ? field('沖銷件數', `<input id="fQty" type="number" min="1" max="${c.qty}" value="${c.qty}">`) : '') +
+      (m.m === '校正' ? field('在哪個地點', `<select id="fLoc">${locOpts}</select>`) + field('校正數量（加回填正數，扣掉填負數）', `<input id="fQty" type="number" value="${m.qty}">`) : '') +
+      field('備註（查明的原因）', '<input id="fNote" type="text" maxlength="60">'),
+    onSave: async () => {
+      const qty = m.m === '沖銷' || m.m === '校正' ? Number(fv('fQty')) : 0;
+      if ((m.m === '沖銷' || m.m === '校正') && (!Number.isInteger(qty) || !qty)) return fail('請輸入數量（不能是 0）');
+      if (m.m === '沖銷' && (qty < 1 || qty > c.qty)) return fail(`沖銷件數要在 1～${c.qty} 之間`);
+      const loc = m.m === '校正' ? fv('fLoc') : null;
+      if (!await confirmBox(`以「${m.m}」結案？` + (qty ? `\n${storeName(m.m === '沖銷' ? c.from : loc)} ${qty > 0 ? '+' : ''}${qty}` : '\n庫存不動'), '結案')) return false;
+      const ok = await cfgRun(() => FB.ops.closeCase({ uid: uid(), device: S.device, batchId: newBatchId(), caseId: c.id, method: m.m, loc, qty, staff: S.admin.staff, note: fv('fNote') }), '已結案');
+      if (ok) loadCases();
+      return ok;
+    }
+  });
+  $('#cfSave').textContent = '結案';
+}
+
 // 庫存總覽：即時監聽各地點的庫存文件（一個地點一份文件，一次讀取）
-const OV = { group: 'store', stock: {}, unsub: [] };
+const OV = { group: 'store', stock: {}, transit: {}, unsub: [] };
 
 function ovLocs() {
   const all = activeLocations();
@@ -1591,6 +2014,17 @@ function startOverview() {
       if (S.view === 'overview') renderOverview();
     }, e => toast(fbErr(e).message, 'err')));
   });
+  // 在途：還沒收貨的出貨單，算到收貨地點
+  OV.unsub.push(F.onSnapshot(F.query(F.collection(FB.db, 'shipments'), F.where('status', '==', '在途')), qs => {
+    const t = {};
+    qs.docs.forEach(d => {
+      const x = d.data();
+      const m = t[x.to] = t[x.to] || {};
+      Object.entries(x.lines || {}).forEach(([c, n]) => { m[c] = (m[c] || 0) + n; });
+    });
+    OV.transit = t;
+    if (S.view === 'overview') renderOverview();
+  }, e => toast(fbErr(e).message, 'err')));
 }
 
 ENTER.overview = () => {
@@ -1633,10 +2067,11 @@ function renderOverview() {
         const cf = locConf(l.code, i.code);
         if (!cf) return '<td class="muted">—</td>';
         const q = OV.stock[l.code]?.[i.code] || 0;
+        const tr = OV.transit[l.code]?.[i.code] || 0;
         const b = cf.base || 0;
-        const lack = b > 0 ? Math.max(0, b - q) : 0;
+        const lack = b > 0 ? Math.max(0, b - q - tr) : 0;
         if (lack > 0) { anyShort = true; lackTotal[l.code] += lack; }
-        return `<td class="${lack > 0 ? 'short' : ''}"><span class="qq">${q || (b > 0 ? 0 : '·')}</span>${b > 0 ? `<span class="bb"> / ${b}</span>` : ''}${lack > 0 ? `<span class="lack">缺 ${lack}</span>` : ''}</td>`;
+        return `<td class="${lack > 0 ? 'short' : ''}"><span class="qq">${q || (b > 0 ? 0 : '·')}</span>${b > 0 ? `<span class="bb"> / ${b}</span>` : ''}${tr ? `<span class="transit">在途 ${tr}</span>` : ''}${lack > 0 ? `<span class="lack">缺 ${lack}</span>` : ''}</td>`;
       }).join('');
       if (onlyShort && !anyShort) return;
       rows.push(`<tr><td class="nm">${esc(i.name)}<small>${esc(i.code)}</small></td>${cells}</tr>`);
@@ -1648,7 +2083,7 @@ function renderOverview() {
   });
   html += '</tbody>';
   $('#ovTable').innerHTML = shown ? html : '<tr><td class="empty">沒有符合的品項</td></tr>';
-  $('#ovSummary').innerHTML = '格式：目前數量 / 基準量（基準量 0＝不列入待補）。即時更新。待補件數：' +
+  $('#ovSummary').innerHTML = '格式：目前數量 / 基準量（基準量 0＝不列入待補）；在途＝已出貨、還沒收貨。缺＝基準量 −（目前＋在途）。即時更新。待補件數：' +
     locs.map(l => `${esc(l.name)} <b>${lackTotal[l.code]}</b>`).join('　');
 }
 
@@ -1749,7 +2184,7 @@ function renderAnomaly() {
   const get = p => (P[p] = P[p] || { addN: 0, addQ: 0, rev: 0, lost: 0, days: 0 });
   AN.recs.forEach(x => {
     if (x.type === '補登' && x.resp) { get(x.resp).addN++; get(x.resp).addQ += -x.qty; }
-    if (x.type === '沖銷') get(x.resp || x.staff).rev++;
+    if (x.type === '沖銷' && !x.ship && !x.caseId) get(x.resp || x.staff).rev++;   // 撤銷出貨單、案件結案不算個人失誤
   });
   AN.cases.forEach(c => { if (c.source === '袋子不見' && c.refStaff) get(c.refStaff).lost++; });
   Object.entries(AN.stats.unchecked || {}).forEach(([p, n]) => { get(p).days = n; });
@@ -1786,11 +2221,11 @@ function renderAnomaly() {
       sl.map(l => `<div><b>${esc(storeName(l))}</b> ${su[l].length} 天：<span class="muted small">${su[l].map(d => String(d).slice(4, 6) + '/' + String(d).slice(6)).join('、')}</span></div>`).join('') + '</div>';
   }
 
-  // 袋子不見的案件
+  // 這個月的差異案件
   if (AN.cases.length) {
-    html += '<div class="card"><h3>差異案件（袋子不見）</h3>' + AN.cases.sort((a, b) => b.at - a.at).map(c =>
-      `<div class="small" style="padding:4px 0;border-bottom:1px solid var(--line)"><b>${esc(itemName(c.code))} ×${c.qty}</b>　${esc(storeName(c.loc))}・${esc(fmtTime(c.at).slice(5))}・${esc(staffName(c.refStaff))} 取用・<span class="tag">${esc(c.status)}</span></div>`).join('') +
-      '<p class="muted small">結案（沖銷／校正／遺失）在第三階段開放。</p></div>';
+    html += '<div class="card"><h3>差異案件</h3>' + AN.cases.sort((a, b) => b.at - a.at).map(c =>
+      `<div class="small" style="padding:4px 0;border-bottom:1px solid var(--line)"><span class="tag">${esc(c.source)}</span><b>${esc(itemName(c.code))} ×${c.qty}</b>　${esc(storeName(c.loc))}・${esc(fmtTime(c.at).slice(5))}・${esc(staffName(c.refStaff || c.staff))}${c.source === '袋子不見' ? ' 取用' : ' 收貨'}・<span class="tag">${esc(c.status)}</span></div>`).join('') +
+      '<p class="muted small">結案請到管理首頁的「差異案件」。</p></div>';
   }
   $('#anBody').innerHTML = html;
 }

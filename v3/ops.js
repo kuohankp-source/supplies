@@ -221,8 +221,192 @@ export function makeOps(F, db) {
     await F.updateDoc(doc(db, 'records', recordId), { resp });
   }
 
+  // ───── 調撥（C 階段）─────
+  // 出貨：扣出貨方庫存（類型「出貨」），建立出貨單（在途）。出貨單ID＝批次ID，重送不會重複。
+  //   from＝'VENDOR' 代表廠商直送門市：只建出貨單，不扣任何庫存。
+  //   lines：[{ code, qty }]，qty 是正數（出貨件數）
+  async function ship({ uid, device, batchId, from, to, staff, lines, note = '' }) {
+    if (!lines.length) throw new Error('沒有品項');
+    return runTransaction(db, async tx => {
+      const shRef = doc(db, 'shipments', batchId);
+      const vendor = from === 'VENDOR';
+      const bRef = doc(db, 'batches', batchId);
+      if (vendor) { if ((await tx.get(shRef)).exists()) return { dup: true }; }
+      else if ((await tx.get(bRef)).exists()) return { dup: true };
+      const sRef = vendor ? null : doc(db, 'stock', from);
+      if (sRef) await tx.get(sRef);
+      const at = serverTimestamp();
+      const day = ymd();
+      const map = {};
+      lines.forEach(l => { map[l.code] = (map[l.code] || 0) + l.qty; });
+      if (!vendor) {
+        tx.set(bRef, { loc: from, type: '出貨', n: lines.length, by: uid, at });
+        const q = {}, t = {};
+        Object.entries(map).forEach(([code, n]) => {
+          tx.set(doc(db, 'records', `${batchId}-${code}`), {
+            batch: batchId, at, ymd: day, loc: from, device: device.code, devName: device.name, staff,
+            code, qty: -n, type: '出貨', resp: null, ref: null, ship: batchId,
+            check: null, checkBatch: null, note, reversedBy: null, by: uid
+          });
+          q[code] = F.increment(-n);
+          t[code] = at;
+        });
+        tx.set(sRef, { q, t, lastBatch: batchId }, { merge: true });
+      }
+      tx.set(shRef, {
+        from, to, status: '在途', lines: map, n: Object.values(map).reduce((a, b) => a + b, 0), note,
+        by: uid, staff, at, ymd: day,
+        recv: null, recvAt: null, recvBy: null, recvStaff: null, recvDevice: null, recvBatch: null,
+        cancelAt: null, cancelBy: null, cancelBatch: null
+      });
+      return { dup: false };
+    });
+  }
+
+  // 比對出貨與實收：回傳 [{ code, source: '短收'|'多收', qty }]
+  function shipDiffs(lines, recv) {
+    const out = [];
+    new Set([...Object.keys(lines), ...Object.keys(recv)]).forEach(code => {
+      const d = (recv[code] || 0) - (lines[code] || 0);
+      if (d) out.push({ code, source: d < 0 ? '短收' : '多收', qty: Math.abs(d) });
+    });
+    return out;
+  }
+
+  // 收貨：以現貨為準，實收幾件就入帳幾件（類型「調撥入庫」）。和出貨單不同時，每個品項開一筆差異案件，
+  // 並寫一筆通報（晚上彙整給店長）。出貨單在這段時間被撤銷或已被收貨時會失敗（code: 'changed'）。
+  //   recv：{ 品項代碼: 實收件數 }（0 件的不用放）
+  async function receive({ uid, device, batchId, shipId, staff, recv, notify = null, note = '' }) {
+    return runTransaction(db, async tx => {
+      const bRef = doc(db, 'batches', batchId);
+      if ((await tx.get(bRef)).exists()) return { dup: true };
+      const shRef = doc(db, 'shipments', shipId);
+      const sh = (await tx.get(shRef)).data();
+      if (!sh || sh.status !== '在途') {
+        throw Object.assign(new Error(sh?.status === '已撤銷' ? '這張出貨單已被管理者撤銷' : '這張出貨單已經收貨了'), { code: 'changed' });
+      }
+      const loc = sh.to;
+      const sRef = doc(db, 'stock', loc);
+      await tx.get(sRef);
+      const at = serverTimestamp();
+      const day = ymd();
+      const r = {};
+      Object.entries(recv).forEach(([c, n]) => { if (n > 0) r[c] = n; });
+      const diffs = shipDiffs(sh.lines, r);
+      tx.set(bRef, { loc, type: '調撥入庫', n: Object.keys(r).length, by: uid, at });
+      const q = {}, t = {};
+      Object.entries(r).forEach(([code, n]) => {
+        tx.set(doc(db, 'records', `${batchId}-${code}`), {
+          batch: batchId, at, ymd: day, loc, device: device.code, devName: device.name, staff,
+          code, qty: n, type: '調撥入庫', resp: null, ref: null, ship: shipId,
+          check: null, checkBatch: null, note, reversedBy: null, by: uid
+        });
+        q[code] = F.increment(n);
+        t[code] = at;
+      });
+      if (Object.keys(q).length) tx.set(sRef, { q, t, lastBatch: batchId }, { merge: true });
+      tx.update(shRef, {
+        status: diffs.length ? '有差異' : '已收貨', recv: r,
+        recvAt: at, recvBy: uid, recvStaff: staff, recvDevice: device.code, recvBatch: batchId
+      });
+      diffs.forEach((d, i) => {
+        tx.set(doc(db, 'cases', `${batchId}-C${i + 1}`), {
+          source: d.source, loc, code: d.code, qty: d.qty, ship: shipId, from: sh.from, batch: batchId,
+          staff, status: '未結案', by: uid, at
+        });
+      });
+      if (diffs.length && notify) {
+        tx.set(doc(db, 'notifications', batchId), { kind: '收貨差異', channel: 'manager', loc, text: notify(diffs, sh), at, by: uid, sent: false });
+      }
+      return { dup: false, diffs, shipment: sh };
+    });
+  }
+
+  // 撤銷出貨單（管理者，限在途）：每個品項寫一筆沖銷、庫存加回出貨方
+  async function cancelShipment({ uid, device, batchId, shipId, staff }) {
+    return runTransaction(db, async tx => {
+      const shRef = doc(db, 'shipments', shipId);
+      const sh = (await tx.get(shRef)).data();
+      if (!sh) throw new Error('找不到這張出貨單');
+      if (sh.status !== '在途') throw Object.assign(new Error('這張出貨單已經收貨或撤銷了'), { code: 'changed' });
+      const at = serverTimestamp();
+      if (sh.from !== 'VENDOR') {
+        // 每個品項一筆沖銷（對照出貨單；出貨紀錄本身不標 reversedBy）
+        const bRef = doc(db, 'batches', batchId);
+        if ((await tx.get(bRef)).exists()) return { dup: true };
+        const sRef = doc(db, 'stock', sh.from);
+        await tx.get(sRef);
+        const codes = Object.keys(sh.lines);
+        tx.set(bRef, { loc: sh.from, type: '沖銷', n: codes.length, by: uid, at });
+        const q = {}, t = {};
+        codes.forEach(code => {
+          const n = sh.lines[code];
+          tx.set(doc(db, 'records', `${batchId}-${code}`), {
+            batch: batchId, at, ymd: ymd(), loc: sh.from, device: device.code, devName: device.name, staff,
+            code, qty: n, type: '沖銷', resp: sh.staff ?? null, ref: `${shipId}-${code}`, ship: shipId,
+            check: null, checkBatch: null, note: '撤銷出貨單', reversedBy: null, by: uid
+          });
+          q[code] = F.increment(n);
+          t[code] = at;
+        });
+        tx.set(sRef, { q, t, lastBatch: batchId }, { merge: true });
+      }
+      tx.update(shRef, { status: '已撤銷', cancelAt: at, cancelBy: uid, cancelBatch: batchId });
+      return { dup: false };
+    });
+  }
+
+  // 差異案件結案（管理者）：
+  //   沖銷  ＝出貨時就多記了 → 對出貨方的出貨紀錄沖銷 qty 件，出貨方庫存加回（只限短收、出貨方不是廠商）
+  //   校正  ＝在 loc 寫一筆校正 qty（可正可負）
+  //   遺失  ＝寫一筆數量 0 的「遺失」，只留紀錄
+  //   不調整＝不寫異動紀錄，只結案（例如廠商多送）
+  async function closeCase({ uid, device, batchId, caseId, method, loc, qty, staff, note = '' }) {
+    return runTransaction(db, async tx => {
+      const bRef = doc(db, 'batches', batchId);
+      if ((await tx.get(bRef)).exists()) return { dup: true };
+      const cRef = doc(db, 'cases', caseId);
+      const c = (await tx.get(cRef)).data();
+      if (!c) throw new Error('找不到這個案件');
+      if (c.status !== '未結案') throw Object.assign(new Error('這個案件已經結案了'), { code: 'changed' });
+      let rec = null;
+      if (method === '沖銷') {
+        if (c.source !== '短收' || !c.ship || c.from === 'VENDOR') throw new Error('這個案件不能用沖銷結案');
+        const oid = `${c.ship}-${c.code}`;
+        const o = (await tx.get(doc(db, 'records', oid))).data();
+        if (!o || o.type !== '出貨') throw new Error('找不到原本的出貨紀錄');
+        if (qty <= 0 || qty > -o.qty) throw new Error('沖銷件數不對');
+        rec = { loc: o.loc, qty, type: '沖銷', ref: oid, ship: c.ship, resp: o.staff ?? null };
+      } else if (method === '校正') {
+        if (!Number.isInteger(qty) || !qty) throw new Error('校正數量不能是 0');
+        rec = { loc, qty, type: '校正', ref: null, ship: c.ship || null, resp: null };
+      } else if (method === '遺失') {
+        rec = { loc: c.loc, qty: 0, type: '遺失', ref: c.ref || null, ship: c.ship || null, resp: c.refStaff || null };
+      } else if (method !== '不調整') throw new Error('結案方式不對');
+      const bLoc = rec ? rec.loc : c.loc;
+      const sRef = rec?.qty ? doc(db, 'stock', rec.loc) : null;
+      if (sRef) await tx.get(sRef);
+      const at = serverTimestamp();
+      tx.set(bRef, { loc: bLoc, type: '結案', n: rec ? 1 : 0, by: uid, at });
+      if (rec) {
+        tx.set(doc(db, 'records', `${batchId}-${c.code}`), {
+          batch: batchId, at, ymd: ymd(), loc: rec.loc, device: device.code, devName: device.name, staff,
+          code: c.code, qty: rec.qty, type: rec.type, resp: rec.resp, ref: rec.ref, ship: rec.ship,
+          check: null, checkBatch: null, note: `差異案件結案（${c.source}）${note ? '：' + note : ''}`, reversedBy: null, by: uid, caseId
+        });
+      }
+      if (sRef) tx.set(sRef, { q: { [c.code]: F.increment(rec.qty) }, t: { [c.code]: at }, lastBatch: batchId }, { merge: true });
+      tx.update(cRef, {
+        status: '已結案', closeMethod: method, closeNote: note, closeBy: uid, closeStaff: staff,
+        closeAt: at, closeBatch: batchId, closeLoc: bLoc, closeQty: rec ? rec.qty : 0
+      });
+      return { dup: false };
+    });
+  }
+
   return {
     ymd, newKey, bindNew, rebind, myDevice, submit, reverse, reconcile, setResp,
+    ship, shipDiffs, receive, cancelShipment, closeCase,
     updateConfig, saveDevice, resetDeviceBinding, requestAdmin, approveAdmin, rejectAdmin, updateAdmin, removeAdmin
   };
 }
