@@ -626,7 +626,7 @@ ENTER.scan = opts => {
   $('#scanStaff').textContent = who.name;
   const type = scanType(S.scan);
   $('#scanOpening').innerHTML = type === '期初' ? '<div class="banner warn">期初模式：這批會記為「期初」</div>'
-    : kind === '取用' ? '<div class="banner info">標籤請放進回收桶</div>' : '';
+    : kind === '取用' ? '<div class="banner info">請將掃描後的夾鏈袋放入暫存回收桶</div>' : '';
   if (kind === '核對') renderCountStep();
   $('#scanSubmit').className = 'btn ' + tone;
   $('#scanSubmit').textContent = kind === '核對' ? '掃描結束' : '送出';
@@ -1036,7 +1036,7 @@ $('#scanSubmit').addEventListener('click', async () => {
     $('#doneTitle').textContent = `${type}完成，共 ${total} 件` + (r.dup ? '（先前已送出）' : '');
     $('#doneList').innerHTML = lines.map(x =>
       `<li><div class="q">${x.qty}</div><div class="nm"><b>${esc(itemName(x.code))}</b><small>${esc(x.code)}</small></div></li>`).join('') +
-      (type === '取用' ? '<li class="muted">標籤請放進回收桶</li>' : '');
+      (type === '取用' ? '<li class="muted">請將掃描後的夾鏈袋放入暫存回收桶</li>' : '');
     S.lastKind = sc.kind;
     S.lastMgr = sc.mgr;
     $('#doneAgain').hidden = false;
