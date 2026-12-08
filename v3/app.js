@@ -1666,6 +1666,12 @@ $('#admLoginBtn').addEventListener('click', async () => {
         : '這個帳號不在管理者名單裡');
     }
     save('sup_admin_email', email);
+    // 早期從試算表同步進來的管理者沒有 Email：登入時自己補上（管理者名單才分得出誰是誰）
+    const myEmail = cred.user.email || email;
+    if (a.data().email !== myEmail) {
+      FB.ops.updateAdmin(cred.user.uid, cred.user.uid, { name: a.data().name || myEmail, staff: a.data().staff || '', email: myEmail })
+        .catch(e => console.warn('補 Email 失敗', e));
+    }
     setAdmin({ uid: cred.user.uid, email, name: a.data().name || email, staff: a.data().staff || '', last: Date.now() });
     startListeners();
     $('#admPw').value = '';
@@ -2776,7 +2782,7 @@ function renderCfg() {
           <button class="btn" data-approve="${esc(r.uid)}" style="margin:0">核准</button></li>`).join('') + '</ul></div>' : '') +
       '<div class="card"><h3>管理者</h3><ul class="list">' + CF.admins.map(a => `
         <li class="cfgrow" data-edit="${esc(a.uid)}"><div class="grow"><b>${esc(a.name)}</b>${a.uid === S.admin?.uid ? ' <span class="tag">我</span>' : ''}
-          <div class="muted small">${esc(a.email || '')}${a.staff ? '・人員 ' + esc(a.staff) : ''}</div></div><span class="muted">›</span></li>`).join('') + '</ul></div>' +
+          <div class="muted small">${a.email ? esc(a.email) : 'Email 還沒記錄（本人登入一次就會補上）'}${a.staff ? '・人員 ' + esc(a.staff) : ''}</div></div><span class="muted">›</span></li>`).join('') + '</ul></div>' +
       '<p class="muted small">新增管理者：先由老闆在 Firebase 主控台（Authentication）建立 Email 帳號，對方在任何一台已綁定的手機按「管理登入」，這裡就會出現申請，按「核准」即可。</p>';
   }
 }
@@ -3010,7 +3016,7 @@ function openAdminForm(a, isReq) {
   const staff = (S.data?.staff || []).filter(s => s.active);
   openForm({
     title: isReq ? '核准管理者' : '修改管理者',
-    html: field('Email', `<div class="ro">${esc(a.email || '')}</div>`) +
+    html: field('Email', `<div class="ro">${esc(a.email || '還沒記錄（本人登入一次就會補上）')}</div>`) +
       field('顯示名稱', `<input id="fName" type="text" maxlength="20" value="${esc(a.name || '')}" placeholder="例如 店長">`) +
       field('對應的人員代碼（操作紀錄記在這個人名下）', `<select id="fStaff">${opt('', '不指定', a.staff || '')}${staff.map(s => opt(s.code, s.code + ' ' + s.name, a.staff || '')).join('')}</select>`),
     extra: !isReq && !self ? '<button class="btn ghost block danger-text" id="fRemove">取消這位的管理者資格</button>' : '',
