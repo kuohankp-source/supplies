@@ -3086,7 +3086,7 @@ function zoneOf(pos) {
 const LOC_TYPES = ['主倉庫', '子倉庫', '門市'];
 const CFG_KIND = { items: '品項管理', bases: '基準量設定', locs: '地點管理', staff: '人員管理', devices: '裝置管理', admins: '管理者名單' };
 const CF = { kind: 'items', q: '', showOff: false, devices: null, admins: null, reqs: null, form: null,
-  bLoc: '', bCat: '', bEdit: {}, bStock: null };
+  bLocs: [], bCat: '', bEdit: {}, bStock: null };
 
 ENTER.cfg = (opts = {}) => {
   if (opts.arg && CFG_KIND[opts.arg]) { CF.kind = opts.arg; CF.q = ''; }
@@ -3098,86 +3098,128 @@ ENTER.cfg = (opts = {}) => {
   renderCfg();
 };
 
-// ── 基準量設定：選一個地點，一次調整所有品項的基準量（老闆 12-09 要求）──
+// ── 基準量設定：可同時選多個地點，一次調整所有品項的基準量（老闆 12-09 要求）──
+// 選多個地點時，改一個品項＝這些地點都設成同一個數字；原本不一致的會標「不一致」並列出各地點的值。
 function enterBases() {
   const locs = activeLocations();
-  if (!locs.some(l => l.code === CF.bLoc)) { CF.bLoc = (locs.find(l => l.type === '門市') || locs[0])?.code || ''; CF.bEdit = {}; }
+  CF.bLocs = (CF.bLocs || []).filter(c => locs.some(l => l.code === c));
+  if (!CF.bLocs.length) { const f = locs.find(l => l.type === '門市') || locs[0]; CF.bLocs = f ? [f.code] : []; CF.bEdit = {}; }
+  renderBaseTools();
+  loadBaseStock();
+}
+function renderBaseTools() {
+  const locs = activeLocations();
   const cats = sortedCategories((S.data?.items || []).filter(i => i.active));
   $('#cfgTools').hidden = false;
   $('#cfgTools').innerHTML = `
-    <div class="muted small" style="margin-bottom:6px">地點</div>
-    <select id="bLoc">${locs.map(l => opt(l.code, `${l.name}（${l.type}）`, CF.bLoc)).join('')}</select>
+    <div class="muted small" style="margin-bottom:6px">地點（可多選；選多個時，改的數字會同時套用到這些地點）</div>
+    <div class="chips" id="bLocs">${locs.map(l => `<button data-bloc="${esc(l.code)}" class="chip ${CF.bLocs.includes(l.code) ? 'on' : ''}">${esc(l.name)}</button>`).join('')}</div>
+    <div class="row wrap" style="margin-top:6px">
+      <button class="btn sm ghost" data-bpick="門市">三家門市</button>
+      <button class="btn sm ghost" data-bpick="子倉庫">三個子倉庫</button>
+    </div>
     <div class="row wrap" style="margin-top:8px">
       <select id="bCat" class="grow" style="width:auto">${opt('', '全部類別', CF.bCat)}${cats.map(c => opt(c, c, CF.bCat)).join('')}</select>
       <input id="cfgQ" type="search" placeholder="搜尋名稱或代碼" value="${esc(CF.q)}" class="grow" style="width:auto">
     </div>
     <p class="muted small" style="margin:8px 0 0">基準量是警戒線：目前＋在途低於基準量才列入待補與低庫存通知；0＝不列入。改完按最下面的「儲存」。</p>`;
-  $('#bLoc').addEventListener('change', async e => {
-    if (Object.keys(CF.bEdit).length && !await confirmBox('這個地點還有沒儲存的修改，要放棄嗎？', '放棄修改', true)) { e.target.value = CF.bLoc; return; }
-    CF.bLoc = e.target.value; CF.bEdit = {}; loadBaseStock();
-  });
   $('#bCat').addEventListener('change', e => { CF.bCat = e.target.value; renderBases(); });
   $('#cfgQ').addEventListener('input', e => { CF.q = e.target.value.trim(); renderBases(); });
+}
+async function setBaseLocs(next) {
+  if (!next.length) return toast('至少要選一個地點', 'err');
+  if (Object.keys(CF.bEdit).length && !await confirmBox('還有沒儲存的修改，換地點會放棄這些修改，確定嗎？', '放棄修改', true)) return;
+  CF.bLocs = activeLocations().map(l => l.code).filter(c => next.includes(c));
+  CF.bEdit = {};
+  renderBaseTools();
   loadBaseStock();
 }
+$('#cfgTools').addEventListener('click', e => {
+  if (CF.kind !== 'bases') return;
+  const b = e.target.closest('[data-bloc]');
+  if (b) {
+    const c = b.dataset.bloc;
+    setBaseLocs(CF.bLocs.includes(c) ? CF.bLocs.filter(x => x !== c) : [...CF.bLocs, c]);
+    return;
+  }
+  const p = e.target.closest('[data-bpick]');
+  if (p) setBaseLocs(activeLocations().filter(l => l.type === p.dataset.bpick).map(l => l.code));
+});
 async function loadBaseStock() {
   CF.bStock = null;
   renderBases();
   try {
-    const st = await F.getDoc(dref('stock', CF.bLoc));
-    CF.bStock = st.data()?.q || {};
+    const snaps = await Promise.all(CF.bLocs.map(c => F.getDoc(dref('stock', c))));
+    CF.bStock = Object.fromEntries(CF.bLocs.map((c, i) => [c, snaps[i].data()?.q || {}]));
   } catch (e) { CF.bStock = {}; }
   if (S.view === 'cfg' && CF.kind === 'bases') renderBases();
 }
-function baseOf(code) { return code in CF.bEdit ? CF.bEdit[code] : (Number(locConf(CF.bLoc, code)?.base) || 0); }
+const origBase = (loc, code) => Number(locConf(loc, code)?.base) || 0;
+// 這個品項在所選地點的基準量：一致時回傳數字，不一致回傳 null
+function baseOf(code) {
+  if (code in CF.bEdit) return CF.bEdit[code];
+  const vs = CF.bLocs.map(l => origBase(l, code));
+  return vs.every(v => v === vs[0]) ? vs[0] : null;
+}
 function renderBases() {
   const items = (S.data?.items || []).filter(i => i.active && (!CF.bCat || i.category === CF.bCat) && match(CF.q, i.name, i.code));
-  const st = CF.bStock;
+  const st = CF.bStock, multi = CF.bLocs.length > 1;
   const nEdit = Object.keys(CF.bEdit).length;
+  const head = multi ? `目前<br><small>${CF.bLocs.map(storeName).map(esc).join('／')}</small>` : '目前';
   $('#cfgBody').innerHTML = (sortedCategories(items).map(cat => `<div class="card"><h3>${esc(cat)}</h3>
-      <table class="ov bases"><thead><tr><th style="text-align:left">品項</th><th>目前</th><th>基準量</th></tr></thead><tbody>` +
+      <table class="ov bases"><thead><tr><th style="text-align:left">品項</th><th>${head}</th><th>基準量</th></tr></thead><tbody>` +
       items.filter(i => i.category === cat).map(i => {
-        const b = baseOf(i.code), q = st ? (st[i.code] || 0) : null;
-        return `<tr class="${i.code in CF.bEdit ? 'chg' : ''}"><td class="nm">${esc(i.name)}<small>${esc(i.code)}</small></td>
-          <td class="${q !== null && b > 0 && q < b ? 'short' : ''}">${q === null ? '…' : q}</td>
+        const b = baseOf(i.code);
+        const cur = st ? CF.bLocs.map(l => {
+          const q = st[l]?.[i.code] || 0, bb = i.code in CF.bEdit ? CF.bEdit[i.code] : origBase(l, i.code);
+          return `<span class="${bb > 0 && q < bb ? 'short' : ''}">${q}</span>`;
+        }).join('／') : '…';
+        const mixed = b === null ? `<div class="muted small">不一致：${CF.bLocs.map(l => esc(storeName(l)) + ' ' + origBase(l, i.code)).join('・')}</div>` : '';
+        return `<tr class="${i.code in CF.bEdit ? 'chg' : ''}"><td class="nm">${esc(i.name)}<small>${esc(i.code)}</small>${mixed}</td>
+          <td class="cur">${cur}</td>
           <td><div class="stepper"><button data-bstep="-1" data-code="${esc(i.code)}">−</button>
-            <input data-bcode="${esc(i.code)}" type="number" min="0" step="1" inputmode="numeric" value="${b}">
+            <input data-bcode="${esc(i.code)}" type="number" min="0" step="1" inputmode="numeric" value="${b === null ? '' : b}" placeholder="不一致">
             <button data-bstep="1" data-code="${esc(i.code)}">＋</button></div></td></tr>`;
       }).join('') + '</tbody></table></div>').join('') || '<div class="empty">沒有品項</div>') +
-    `<div class="totalbar"><div class="t">已修改 <b>${nEdit}</b> 項</div>
+    `<div class="totalbar"><div class="t">已修改 <b>${nEdit}</b> 項${multi ? `<span class="muted small">（套用到 ${CF.bLocs.length} 個地點）</span>` : ''}</div>
       <button class="btn ghost" id="bReset" ${nEdit ? '' : 'disabled'}>還原</button>
       <button class="btn" id="bSave" ${nEdit ? '' : 'disabled'}>儲存</button></div>`;
 }
 function setBase(code, v) {
-  const orig = Number(locConf(CF.bLoc, code)?.base) || 0;
-  if (v === orig) delete CF.bEdit[code]; else CF.bEdit[code] = v;
+  // 所有選到的地點本來就都是這個數字 → 不算修改
+  if (CF.bLocs.every(l => origBase(l, code) === v)) delete CF.bEdit[code]; else CF.bEdit[code] = v;
 }
 $('#cfgBody').addEventListener('click', async e => {
   if (CF.kind !== 'bases') return;
   const st = e.target.closest('[data-bstep]');
   if (st) {
-    setBase(st.dataset.code, Math.max(0, baseOf(st.dataset.code) + Number(st.dataset.bstep)));
+    const code = st.dataset.code;
+    const cur = baseOf(code) ?? Math.max(...CF.bLocs.map(l => origBase(l, code)));   // 不一致時從最大值開始加減
+    setBase(code, Math.max(0, cur + Number(st.dataset.bstep)));
     renderBases();
     return;
   }
   if (e.target.id === 'bReset') { CF.bEdit = {}; renderBases(); return; }
   if (e.target.id === 'bSave') {
-    const edits = { ...CF.bEdit }, loc = CF.bLoc;
+    const edits = { ...CF.bEdit }, locs = [...CF.bLocs];
     const ok = await cfgRun(() => FB.ops.updateConfig(uid(), ['locationItems'], l => {
-      const m = l.locationItems[loc] = l.locationItems[loc] || {};
-      Object.entries(edits).forEach(([code, base]) => {
-        if (!m[code] && !base) return;   // 原本沒設定、又設成 0：不用寫
-        m[code] = { position: '', zone: '', inUse: '', ...(m[code] || {}), base };
+      locs.forEach(loc => {
+        const m = l.locationItems[loc] = l.locationItems[loc] || {};
+        Object.entries(edits).forEach(([code, base]) => {
+          if (!m[code] && !base) return;   // 原本沒設定、又設成 0：不用寫
+          m[code] = { position: '', zone: '', inUse: '', ...(m[code] || {}), base };
+        });
       });
-    }), `已儲存 ${storeName(loc)} ${Object.keys(edits).length} 項基準量`);
-    if (ok) { CF.bEdit = {}; }
+    }), `已儲存 ${locs.map(storeName).join('、')}：${Object.keys(edits).length} 項基準量`);
+    if (ok) { CF.bEdit = {}; renderBases(); }
   }
 }, true);
 $('#cfgBody').addEventListener('change', e => {
   const inp = e.target.closest('[data-bcode]');
   if (!inp || CF.kind !== 'bases') return;
+  if (inp.value === '' && baseOf(inp.dataset.bcode) === null) return;   // 不一致、沒填 → 不動
   const v = Number(inp.value);
-  if (!Number.isInteger(v) || v < 0) { toast('基準量要是 0 以上的整數', 'err'); inp.value = baseOf(inp.dataset.bcode); return; }
+  if (inp.value === '' || !Number.isInteger(v) || v < 0) { toast('基準量要是 0 以上的整數', 'err'); inp.value = baseOf(inp.dataset.bcode) ?? ''; return; }
   setBase(inp.dataset.bcode, v);
   renderBases();
 });

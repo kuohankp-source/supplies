@@ -388,3 +388,6 @@ table.ov.bases tr.chg td { background: #fff7d6; }
 table.ov.bases .stepper { justify-content: center; }
 table.ov.bases .stepper button { border: 0; width: 34px; height: 34px; border-radius: 8px; background: #eef1f5; font-size: 18px; font-weight: 700; }
 table.ov.bases .stepper input { width: 48px; }
+table.ov.bases td.cur { white-space: nowrap; }
+table.ov.bases td.cur .short { color: var(--danger); font-weight: 700; }
+table.ov.bases input::placeholder { font-size: 11px; }
