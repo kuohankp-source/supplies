@@ -187,6 +187,7 @@
         <button data-go="ships"><span class="ic">🚚</span>出貨單<span class="badge" id="admShipsN" hidden></span></button>
         <button data-go="pick"><span class="ic">📋</span>取貨清單</button>
         <button data-go="cases"><span class="ic">⚖️</span>差異案件<span class="badge" id="admCasesN" hidden></span></button>
+        <button data-go="counts"><span class="ic">🧮</span>盤點<span class="badge" id="admCountsN" hidden></span></button>
         <button data-go="overview"><span class="ic">📦</span>庫存總覽・待補</button>
         <button data-go="history"><span class="ic">🔎</span>紀錄查詢</button>
         <button data-go="opening"><span class="ic">🚩</span>期初模式</button>
@@ -358,6 +359,38 @@
       <div class="totalbar" id="sdBar" hidden>
         <button class="btn ghost danger-text" id="sdCancel">撤銷出貨單</button>
         <button class="btn" id="sdRecv">確認入帳</button>
+      </div>
+    </section>
+
+    <!-- 盤點單（管理者）：發起、清單 -->
+    <section data-view="counts" hidden>
+      <div class="viewhead">
+        <button class="back" data-go="admin">← 管理</button>
+        <h2>盤點</h2>
+        <button class="link" id="ctReload">重新整理</button>
+      </div>
+      <div class="card">
+        <h3 style="margin-top:0">發起盤點</h3>
+        <div class="muted small" style="margin-bottom:6px">地點</div>
+        <select id="ctLoc"></select>
+        <div class="muted small" style="margin:10px 0 6px">範圍</div>
+        <div id="ctScope"></div>
+        <div id="ctPreview" class="small muted" style="margin-top:8px"></div>
+        <button class="btn block" id="ctCreate" style="margin-top:10px">建立盤點單</button>
+      </div>
+      <div id="ctBody"></div>
+    </section>
+
+    <!-- 盤點單明細：門市店員選格子盤點；管理者另外可看差異、確認、撤銷 -->
+    <section data-view="countDetail" hidden>
+      <div class="viewhead">
+        <button class="back" data-back>← 返回</button>
+        <h2 id="cdTitle">盤點</h2>
+      </div>
+      <div id="cdBody"></div>
+      <div class="totalbar" id="cdBar" hidden>
+        <button class="btn ghost danger-text" id="cdCancel">撤銷盤點</button>
+        <button class="btn" id="cdConfirm">確認校正</button>
       </div>
     </section>
 

@@ -363,3 +363,18 @@ table.ov td .transit { display: block; font-size: 12px; font-weight: 700; color:
 table.ov.pk tbody tr { cursor: pointer; }
 table.ov.pk tbody tr:not(.on) { opacity: .55; }
 table.ov.pk input[type=checkbox] { width: 22px; height: 22px; }
+
+/* 盤點（D 階段） */
+.shst.進行中 { background: var(--warn-bg); color: #7a4d00; }
+.shst.待確認 { background: #e0f2fe; color: #075985; }
+.shst.已確認 { background: var(--ok-bg); color: var(--in); }
+.shst.已撤銷 { background: #eef0f3; color: var(--muted); }
+.ctpos { display: flex; align-items: center; gap: 10px; }
+.ctpos .ck { width: 28px; height: 28px; border-radius: 50%; border: 2px solid var(--line); display: flex; align-items: center; justify-content: center; font-weight: 800; color: #fff; flex: none; }
+.ctpos.done .ck { background: var(--in); border-color: var(--in); }
+.ctpos.done .nm b { color: var(--muted); }
+.ctpos.todo { cursor: pointer; }
+.ctpos .nm { flex: 1; }
+.ctpos .nm small { display: block; color: var(--muted); }
+.ctpos .go { color: var(--primary); font-weight: 800; }
+#scanList li.zero { opacity: .55; }
