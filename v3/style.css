@@ -295,3 +295,24 @@ dialog .row { justify-content: flex-end; }
 .rc.miss { border-left: 6px solid var(--danger); }
 .chips.resp { margin-top: 8px; }
 .antbl td, .antbl th { text-align: center; }
+
+/* 回收桶核對：先數袋子、待確認清單劃線 */
+[data-view="scan"].needcount #camWrap,
+[data-view="scan"].needcount #scanCard,
+[data-view="scan"].needcount .manual,
+[data-view="scan"].needcount #scanListCard,
+[data-view="scan"].needcount .totalbar { display: none; }
+.countstep h3 { margin: 0; }
+.countstep input { flex: 1; font-size: 22px; min-width: 0; }
+.right { text-align: right; }
+.banner.ok { background: var(--ok-bg); color: var(--in); }
+#scanList.chk .chkrow { display: flex; align-items: center; gap: 10px; }
+#scanList.chk .chkrow .ck { width: 28px; height: 28px; border-radius: 50%; border: 2px solid var(--line); display: flex; align-items: center; justify-content: center; font-weight: 800; color: #fff; flex: none; }
+#scanList.chk .chkrow.done .ck { background: #2fbf71; border-color: #2fbf71; }
+#scanList.chk .chkrow.done .nm b { text-decoration: line-through; opacity: .55; }
+#scanList.chk .chkrow.done { cursor: pointer; }
+#scanList.chk .chkrow .nm { flex: 1; }
+#scanList.chk .chkrow .nm small { display: block; color: var(--muted); }
+#scanList.chk .chkhead { font-weight: 800; color: #8a5a00; padding-top: 12px; }
+#scanList.chk .chkrow.extra .q { color: #8a5a00; }
+.rc .pick2 button.found { border-color: var(--line); color: var(--in); }

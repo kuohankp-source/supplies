@@ -89,12 +89,12 @@
         <select id="pickCat" style="margin:8px 0"></select>
         <div id="pickList"></div>
       </div>
-      <div class="card" style="margin-top:14px">
+      <div class="card" id="scanListCard" style="margin-top:14px">
         <h3 id="scanListTitle">已掃描</h3>
         <ul class="list" id="scanList"></ul>
       </div>
       <div class="totalbar">
-        <div class="t">共 <b id="scanTotal">0</b> 件</div>
+        <div class="t"><span id="scanTotalPre">共</span> <b id="scanTotal">0</b> <span id="scanTotalUnit">件</span></div>
         <button class="btn" id="scanSubmit" disabled>送出</button>
       </div>
     </section>

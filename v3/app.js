@@ -564,7 +564,7 @@ function saveCart() {
   const sc = S.scan;
   if (!sc) return;
   const k = cartKey(sc.kind, sc.mgr, sc.staff, sc.store);
-  if (sc.lines.length) save(k, { batchId: sc.batchId, lines: sc.lines, staff: sc.staff, last: sc.last });
+  if (sc.lines.length || sc.counted != null) save(k, { batchId: sc.batchId, lines: sc.lines, staff: sc.staff, last: sc.last, counted: sc.counted ?? null });
   else save(k, null);
 }
 
@@ -608,12 +608,17 @@ ENTER.scan = opts => {
     last: null,
     state: 'scanning',
     card: null,
-    cooldownUntil: 0
+    cooldownUntil: 0,
+    counted: null,   // 核對：店員先數的袋數
+    pend: null       // 核對：待確認的取用（逐件展開），載入前是 null
   };
-  if (saved && saved.lines?.length) {
-    Object.assign(S.scan, { batchId: saved.batchId, lines: saved.lines, last: saved.last });
-    toast(`已恢復上次未送出的 ${saved.lines.length} 件`);
+  if (saved && (saved.lines?.length || saved.counted != null)) {
+    Object.assign(S.scan, { batchId: saved.batchId, lines: saved.lines || [], last: saved.last, counted: saved.counted ?? null });
+    if (saved.lines?.length) toast(`已恢復上次未送出的 ${saved.lines.length} 件`);
   }
+  $('[data-view="scan"]').classList.toggle('needcount', kind === '核對' && S.scan.counted == null);
+  $('#scanList').classList.toggle('chk', kind === '核對');
+  if (kind === '核對') loadPend();
   const plus = kind !== '取用';
   const tone = kind === '核對' ? 'chk' : (plus ? 'in' : 'out');
   $('#scanHead').className = 'viewhead scanhead ' + tone;
@@ -621,12 +626,12 @@ ENTER.scan = opts => {
   $('#scanStaff').textContent = who.name;
   const type = scanType(S.scan);
   $('#scanOpening').innerHTML = type === '期初' ? '<div class="banner warn">期初模式：這批會記為「期初」</div>'
-    : kind === '取用' ? '<div class="banner info">標籤請放進回收桶</div>'
-    : kind === '核對' ? '<div class="banner info">把回收桶裡的標籤<b>全部</b>掃一遍，再按「比對」。桶子是空的也可以直接按「比對」。</div>' : '';
+    : kind === '取用' ? '<div class="banner info">標籤請放進回收桶</div>' : '';
+  if (kind === '核對') renderCountStep();
   $('#scanSubmit').className = 'btn ' + tone;
-  $('#scanSubmit').textContent = kind === '核對' ? '比對' : '送出';
+  $('#scanSubmit').textContent = kind === '核對' ? '掃描結束' : '送出';
   $('#scanPick').hidden = !mgr;
-  $('#scanListTitle').textContent = mgr ? '已加入' : '已掃描';
+  $('#scanListTitle').textContent = mgr ? '已加入' : kind === '核對' ? '待確認清單' : '已掃描';
   if (mgr) {
     $('#pickHint').textContent = '選類別後按＋加入；也可以直接掃條碼。';
     const cats = sortedCategories(pickSource());
@@ -651,10 +656,33 @@ function renderScanCard() {
     box.innerHTML = `<div class="scancard err"><div class="nm">${esc(c.code)}</div><div class="msg">${esc(c.error)}</div></div>`;
     return;
   }
+  if (c.extraAsk) {
+    // 核對：這袋沒有對應的取用（清單沒有，或這一項已經全部劃線）
+    box.innerHTML = `
+      <div class="scancard dupe">
+        <div class="nm">${esc(c.item.name)}</div>
+        <div class="msg">這袋沒有對應的取用紀錄。如果是同一袋重複掃到，請按「取消」；如果真的是另一袋，請按「確認多一袋」。</div>
+        <div class="row" style="margin-top:10px">
+          <button class="btn ghost grow" id="extraNo" style="margin-top:0">取消</button>
+          <button class="btn grow" id="extraYes" style="margin-top:0">確認多一袋</button></div>
+      </div>`;
+    $('#extraNo').addEventListener('click', () => { nextScan(); toast('已取消，沒有加入'); });
+    $('#extraYes').addEventListener('click', () => {
+      S.scan.lines.push({ code: c.item.code, t: Date.now(), extra: true });
+      S.scan.last = c.item.code;
+      saveCart();
+      renderScanList();
+      nextScan();
+    });
+    return;
+  }
+  const what = c.unit
+    ? `✓ 對到 ${esc(staffName(c.unit.staff))} ${esc(fmtTime(new Date(c.unit.at)).slice(5))} 的取用`
+    : `${esc(c.item.code)}・${esc(c.item.category)}　已加入 1 件`;
   box.innerHTML = `
     <div class="scancard ${c.dupe ? 'dupe' : 'ok'}">
       <div class="nm">${esc(c.item.name)}</div>
-      <div class="cd">${esc(c.item.code)}・${esc(c.item.category)}　已加入 1 件</div>
+      <div class="cd">${what}</div>
       ${c.dupe ? '<div class="msg">⚠ 連續掃到相同品項，請確認</div>' : ''}
       ${S.scan.state === 'confirm' ? `<div class="row" style="margin-top:10px">
         <button class="btn ghost grow" id="scanUndo" style="margin-top:0">取消這一筆</button>
@@ -692,7 +720,129 @@ function groupLines(lines) {
   return [...m.values()];
 }
 
+// ── 核對：先數袋子、待確認清單 ──
+// 待確認＝這家店所有「未核對」、沒被沖銷的取用，逐件展開，依時間排序（同品項由最早的開始劃線）
+async function loadUnchecked(loc) {
+  const qs = await F.getDocs(F.query(F.collection(FB.db, 'records'),
+    F.where('loc', '==', loc), F.where('check', '==', '未核對')));
+  return qs.docs.map(d => {
+    const x = d.data({ serverTimestamps: 'estimate' });
+    return { id: d.id, code: x.code, qty: x.qty, at: x.at?.toMillis ? x.at.toMillis() : Date.now(), staff: x.staff, reversed: !!x.reversedBy, type: x.type };
+  }).filter(r => r.type === '取用');
+}
+
+async function loadPend() {
+  const sc = S.scan;
+  try {
+    const recs = await loadUnchecked(sc.store);
+    const units = [];
+    recs.filter(r => !r.reversed).forEach(r => {
+      for (let u = 0; u < -r.qty; u++) units.push({ id: r.id, code: r.code, staff: r.staff, at: r.at });
+    });
+    units.sort((a, b) => a.at - b.at);
+    if (S.scan !== sc) return;
+    sc.pend = units;
+  } catch (e) {
+    if (S.scan !== sc) return;
+    sc.pend = [];
+    toast('讀取待確認清單失敗：' + fbErr(e).message, 'err');
+  }
+  if (S.view === 'scan') { renderCountStep(); renderScanList(); }
+}
+
+// 每件待確認是否已劃線；多出的袋子（確認多一袋）另外列
+function chkState(sc = S.scan) {
+  const pend = sc.pend || [];
+  const cnt = {};
+  sc.lines.forEach(l => { cnt[l.code] = (cnt[l.code] || 0) + 1; });
+  const used = {};
+  const units = pend.map(u => {
+    used[u.code] = (used[u.code] || 0) + 1;
+    return { ...u, done: used[u.code] <= (cnt[u.code] || 0) };
+  });
+  const extra = {};
+  Object.keys(cnt).forEach(c => { const n = cnt[c] - (used[c] || 0); if (n > 0) extra[c] = n; });
+  return { units, extra, done: units.filter(u => u.done).length };
+}
+
+function renderCountStep() {
+  const sc = S.scan;
+  if (!sc || sc.kind !== '核對') return;
+  const box = $('#scanOpening');
+  $('[data-view="scan"]').classList.toggle('needcount', sc.counted == null);
+  if (sc.counted == null) {
+    box.innerHTML = `<div class="card countstep">
+      <h3>第 1 步：回收桶裡有幾袋？</h3>
+      <p class="muted small" style="margin:4px 0 10px">先把桶裡的夾鏈袋（含封條標籤）數一數，桶子是空的就填 0。</p>
+      <div class="row"><input id="cntIn" type="number" inputmode="numeric" min="0" step="1" placeholder="袋數">
+      <button class="btn" id="cntOk" style="margin-top:0">下一步</button></div></div>`;
+    $('#cntOk').addEventListener('click', () => {
+      const v = $('#cntIn').value.trim();
+      if (!/^\d+$/.test(v)) return toast('請輸入袋數（數字）', 'err');
+      sc.counted = +v;
+      saveCart();
+      renderCountStep();
+      renderScanList();
+    });
+    $('#cntIn').addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); $('#cntOk').click(); } });
+    return;
+  }
+  if (sc.pend == null) { box.innerHTML = '<div class="banner info">讀取待確認清單中…</div>'; return; }
+  const n = sc.pend.length, N = sc.counted;
+  box.innerHTML = (N === n
+    ? `<div class="banner ok">你數了 ${N} 袋，待確認的取用也是 ${n} 件，數量吻合。請逐袋掃描。</div>`
+    : `<div class="banner warn">你數了 ${N} 袋，系統待確認的取用有 ${n} 件，差 ${Math.abs(N - n)} 件。請逐袋掃描，系統會幫你找出是哪幾件。</div>`) +
+    `<div class="right small"><button class="link small" id="cntRedo">重新數袋數</button></div>`;
+  $('#cntRedo').addEventListener('click', () => { sc.counted = null; saveCart(); renderCountStep(); renderScanList(); });
+}
+
+function renderChkList() {
+  const sc = S.scan;
+  const ul = $('#scanList');
+  if (sc.pend == null) { ul.innerHTML = '<li class="muted">讀取中…</li>'; return; }
+  const st = chkState(sc);
+  const total = st.units.length;
+  $('#scanListTitle').innerHTML = `待確認清單　<span class="muted small">已確認 ${st.done}／${total}</span>`;
+  let html = total ? '' : '<li class="muted">沒有待確認的取用</li>';
+  html += st.units.map(u => `
+    <li class="chkrow ${u.done ? 'done' : ''}" data-code="${esc(u.code)}">
+      <div class="ck">${u.done ? '✓' : ''}</div>
+      <div class="nm"><b>${esc(itemName(u.code))}</b><small>${esc(staffName(u.staff))}・${esc(fmtTime(new Date(u.at)).slice(5))}</small></div>
+    </li>`).join('');
+  const ex = Object.keys(st.extra);
+  if (ex.length) {
+    html += '<li class="chkhead">多出的袋子（完成時補登）</li>' + ex.map(c => `
+      <li class="chkrow extra">
+        <div class="q">${st.extra[c]}</div>
+        <div class="nm"><b>${esc(itemName(c))}</b><small>${esc(c)}</small></div>
+        <button class="iconbtn del" data-del="${esc(c)}" aria-label="拿掉一件">−</button>
+      </li>`).join('');
+  }
+  ul.innerHTML = html;
+  $('#scanTotal').textContent = sc.lines.length;
+  $('#scanTotalPre').textContent = '已掃';
+  $('#scanTotalUnit').textContent = sc.counted != null ? `袋（數了 ${sc.counted} 袋）` : '袋';
+  $('#scanSubmit').disabled = sc.counted == null || sc.pend == null;
+}
+
+// 劃線清單上點已確認的一件 → 取消這一件
+$('#scanList').addEventListener('click', async e => {
+  const li = e.target.closest('.chkrow.done');
+  if (!li || S.scan?.kind !== '核對') return;
+  const name = li.querySelector('b').textContent;
+  if (!await confirmBox(`取消一件「${name}」的確認？\n（取消後要重新掃那一袋）`, '取消確認')) return;
+  const code = li.dataset.code;
+  for (let i = S.scan.lines.length - 1; i >= 0; i--) {
+    if (S.scan.lines[i].code === code) { S.scan.lines.splice(i, 1); break; }
+  }
+  saveCart();
+  renderScanList();
+});
+
 function renderScanList() {
+  if (S.scan.kind === '核對') { renderChkList(); return; }
+  $('#scanTotalUnit').textContent = '件';
+  $('#scanTotalPre').textContent = '共';
   const groups = groupLines(S.scan.lines).reverse();
   const ul = $('#scanList');
   if (!groups.length) {
@@ -781,6 +931,29 @@ function handleCode(raw, source) {
     return;
   }
   const dupe = S.scan.last === code;
+  if (S.scan.kind === '核對') {
+    if (S.scan.counted == null) { SND.err(); toast('請先輸入回收桶裡有幾袋', 'err'); return; }
+    if (S.scan.pend == null) { toast('清單讀取中，請稍候', 'err'); return; }
+    const st = chkState();
+    const unit = st.units.find(u => u.code === code && !u.done);
+    S.scan.state = 'confirm';
+    $('#camWrap').classList.add('paused');
+    if (!unit) {
+      // 清單沒有這一項，或已經全部劃線：先問是重複掃到還是真的多一袋
+      S.scan.card = { item: it, extraAsk: true };
+      SND.dupe();
+      renderScanCard();
+      return;
+    }
+    S.scan.lines.push({ code, t: Date.now() });
+    S.scan.last = code;
+    S.scan.card = { item: it, dupe, unit };
+    dupe ? SND.dupe() : SND.ok();
+    saveCart();
+    renderScanCard();
+    renderScanList();
+    return;
+  }
   S.scan.lines.push({ code, t: Date.now() });
   S.scan.last = code;
   S.scan.state = 'confirm';
@@ -812,7 +985,7 @@ document.addEventListener('keydown', e => {
   kb.at = now;
   if (e.key === 'Enter') {
     if (kb.buf.length >= 2) { e.preventDefault(); handleCode(kb.buf, 'gun'); }
-    else if (S.scan?.state === 'confirm' && !kb.buf) { e.preventDefault(); nextScan(); }
+    else if (S.scan?.state === 'confirm' && !kb.buf && !S.scan.card?.extraAsk) { e.preventDefault(); nextScan(); }
     kb.buf = '';
   } else if (e.key.length === 1) {
     kb.buf += e.key;
@@ -821,7 +994,23 @@ document.addEventListener('keydown', e => {
 
 $('#scanSubmit').addEventListener('click', async () => {
   const sc = S.scan;
-  if (sc.kind === '核對') { startRecon(); return; }
+  if (sc.kind === '核對') {
+    if (sc.state === 'confirm') nextScan();
+    const n = sc.lines.length, N = sc.counted;
+    if (n !== N) {
+      const v = await chooseBox(n < N
+        ? `你剛才數了 ${N} 袋，但只掃了 ${n} 袋。\n還有袋子沒掃到嗎？`
+        : `你剛才數了 ${N} 袋，但掃了 ${n} 袋。\n是不是有同一袋重複掃到？可以在清單上點已劃線的那一件取消。`,
+        [{ value: 'scan', label: n < N ? '繼續掃' : '回去檢查' }, { value: 'fix', label: `我數錯了，改成 ${n} 袋` }]);
+      if (v !== 'fix') return;
+      sc.counted = n;
+      saveCart();
+      renderCountStep();
+      renderScanList();
+    }
+    startRecon();
+    return;
+  }
   if (!sc.lines.length) return;
   const type = scanType(sc);
   if (!type) return toast('期初模式已關閉；門市入庫要對出貨單（第三階段開放）', 'err');
@@ -990,12 +1179,7 @@ async function startRecon() {
   const done = busy('比對中…');
   try {
     const loc = sc.store;
-    const qs = await F.getDocs(F.query(F.collection(FB.db, 'records'),
-      F.where('loc', '==', loc), F.where('check', '==', '未核對')));
-    const recs = qs.docs.map(d => {
-      const x = d.data({ serverTimestamps: 'estimate' });
-      return { id: d.id, code: x.code, qty: x.qty, at: x.at?.toMillis ? x.at.toMillis() : Date.now(), staff: x.staff, reversed: !!x.reversedBy, type: x.type };
-    }).filter(r => r.type === '取用');
+    const recs = await loadUnchecked(loc);
     const tags = {};
     sc.lines.forEach(l => { tags[l.code] = (tags[l.code] || 0) + 1; });
     RC.tags = tags;
@@ -1068,19 +1252,21 @@ function renderRecon() {
   }
   if (miss.length) {
     const units = miss.reduce((a, r) => a + r.missing, 0);
-    html += `<div class="card rc miss"><h3>有掃沒袋 ${units} 件：請逐件選擇</h3>`;
+    html += `<div class="card rc miss"><h3>還有 ${units} 件取用沒有對到袋子</h3>
+      <p class="small" style="margin:0 0 6px">請先找找回收桶、桌面、垃圾桶。找到了就按「找到了」回去掃；找不到再逐件選擇。</p>`;
     miss.forEach(r => {
       for (let u = 0; u < r.missing; u++) {
         const k = r.id + '|' + u;
         const v = RC.unit[k];
         html += `<div class="rcrow"><div class="nm"><b>${esc(itemName(r.code))}</b><small>${esc(fmtTime(new Date(r.at)).slice(5))}・${esc(staffName(r.staff))} 取用</small></div>
           <div class="pick2">
+            <button class="found" data-found="1">找到了</button>
             <button class="over ${v === 'over' ? 'on' : ''}" data-unit="${esc(k)}" data-v="over">多掃了</button>
             <button class="lost ${v === 'lost' ? 'on' : ''}" data-unit="${esc(k)}" data-v="lost">袋子不見了</button>
           </div></div>`;
       }
     });
-    html += '<p class="muted small" style="margin:8px 0 0">多掃了：當初掃了但其實沒拿，會沖銷那一件。袋子不見了：會通報店長、開差異案件。</p></div>';
+    html += '<p class="muted small" style="margin:8px 0 0">多掃了：當初掃了但其實沒拿，會沖銷那一件。袋子不見了：會開差異案件，晚上通報店長。</p></div>';
   }
   $('#rcBody').innerHTML = html;
   const p = rcPending();
@@ -1089,6 +1275,12 @@ function renderRecon() {
 }
 
 $('#rcBody').addEventListener('click', e => {
+  if (e.target.closest('[data-found]')) {
+    RC.match = null;
+    history.back();
+    toast('請把找到的袋子掃進來，再按「掃描結束」');
+    return;
+  }
   const u = e.target.closest('[data-unit]');
   if (u) { RC.unit[u.dataset.unit] = u.dataset.v; renderRecon(); return; }
   const r = e.target.closest('[data-resp]');
@@ -1122,6 +1314,7 @@ $('#rcSubmit').addEventListener('click', async () => {
   let plan;
   try { plan = buildPlan(RC.match, RC.tags, choices, RC.resp, RC.cands); } catch (e) { return toast(e.message, 'err'); }
   plan.notify = reconNotify(plan, sc.store, sc.staff);
+  plan.summary.counted = sc.counted ?? null;
   const s = plan.summary;
   const ok = await confirmBox(`完成核對？\n\n吻合 ${s.matched} 件` +
     (s.added ? `\n補登 ${s.added} 件` : '') + (s.over ? `\n多掃沖銷 ${s.over} 件` : '') + (s.lost ? `\n袋子不見 ${s.lost} 件（會通報店長）` : ''), '完成核對');
@@ -1138,7 +1331,7 @@ $('#rcSubmit').addEventListener('click', async () => {
     $('#doneList').innerHTML = [
       ['吻合', s.matched], ['補登', s.added], ['多掃沖銷', s.over], ['袋子不見', s.lost]
     ].filter(([, n]) => n).map(([t, n]) => `<li><div class="q">${n}</div><div class="nm"><b>${t}</b></div></li>`).join('') +
-      '<li><div class="nm"><b style="font-size:22px;color:#0f766e">請把標籤倒進循環箱</b></div></li>';
+      '<li><div class="nm"><b style="font-size:22px;color:#0f766e">請把夾鏈袋放進循環箱</b></div></li>';
     $('#doneAgain').hidden = true;
     $('#doneHome').dataset.go = 'home';
     $('#doneHome').textContent = '回首頁';
