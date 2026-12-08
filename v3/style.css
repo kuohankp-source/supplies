@@ -353,3 +353,13 @@ dialog .row { justify-content: flex-end; }
 .csbtns { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
 .csbtns .btn { margin: 0; flex: 1 1 40%; }
 table.ov td .transit { display: block; font-size: 12px; font-weight: 700; color: #0e7490; }
+
+/* 取貨清單勾選、清空清單 */
+.btn.sm { min-height: 0; padding: 8px 12px; font-size: 15px; width: auto; }
+.cardhead { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.cardhead h3 { margin: 0; }
+.cardhead + .list { margin-top: 8px; }
+.pkbar { display: flex; gap: 8px; flex-wrap: wrap; }
+table.ov.pk tbody tr { cursor: pointer; }
+table.ov.pk tbody tr:not(.on) { opacity: .55; }
+table.ov.pk input[type=checkbox] { width: 22px; height: 22px; }

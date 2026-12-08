@@ -90,7 +90,7 @@
         <div id="pickList"></div>
       </div>
       <div class="card" id="scanListCard" style="margin-top:14px">
-        <h3 id="scanListTitle">已掃描</h3>
+        <div class="cardhead"><h3 id="scanListTitle">已掃描</h3><button class="btn sm ghost" id="scanClear" hidden>清空清單</button></div>
         <ul class="list" id="scanList"></ul>
       </div>
       <div class="totalbar">
@@ -376,7 +376,7 @@
       </div>
       <div class="card" id="pkBody"></div>
       <div class="totalbar">
-        <div class="t">需補 <b id="pkTotal">0</b> 件</div>
+        <div class="t">已選 <b id="pkItems">0</b> 項 <b id="pkTotal">0</b> 件</div>
         <button class="btn" id="pkGo" disabled>帶入出貨</button>
       </div>
     </section>

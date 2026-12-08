@@ -666,11 +666,12 @@ ENTER.scan = opts => {
   }
   if (opts.preset?.length) {
     // 從取貨清單帶入：預期數量直接放進清單，撿貨時可以再增減
+    const replaced = S.scan.lines.length;
     S.scan.lines = [];
     opts.preset.forEach(p => { for (let i = 0; i < p.qty; i++) S.scan.lines.push({ code: p.code, t: Date.now() }); });
     S.scan.last = null;
     saveCart();
-    toast(`已帶入取貨清單 ${S.scan.lines.length} 件，撿貨時可以再增減`);
+    toast(`已帶入取貨清單 ${S.scan.lines.length} 件${replaced ? `（取代上次未送出的 ${replaced} 件）` : ''}，撿貨時可以再增減`);
   }
   $('[data-view="scan"]').classList.toggle('needcount', kind === '核對' && S.scan.counted == null);
   $('#scanList').classList.toggle('chk', isChkKind(kind));
@@ -921,9 +922,21 @@ function renderScanList() {
       </li>`).join('');
   }
   $('#scanTotal').textContent = S.scan.lines.length;
+  $('#scanClear').hidden = S.scan.lines.length < 2;
   $('#scanSubmit').disabled = !S.scan.lines.length && S.scan.kind !== '核對';
   if (S.scan.mgr) renderPick();
 }
+
+$('#scanClear').addEventListener('click', async () => {
+  const sc = S.scan;
+  if (!sc?.lines.length) return;
+  if (!await confirmBox(`清空清單上的 ${sc.lines.length} 件？（還沒送出，不會動到庫存）`, '清空', true)) return;
+  sc.lines = [];
+  sc.last = null;
+  saveCart();
+  renderScanCard();
+  renderScanList();
+});
 
 // 管理者進貨：清單挑選（列出全部啟用品項）
 function pickSource() {
@@ -1872,6 +1885,7 @@ $('#pkTo').addEventListener('click', e => {
 });
 $('#pkFrom').addEventListener('change', e => { PK.from = e.target.value; PK.autoFrom = false; loadPick(); });
 async function loadPick() {
+  PK.sel = null;
   $('#pkBody').innerHTML = '<div class="empty">計算中…</div>';
   if (!PK.to) { $('#pkBody').innerHTML = '<div class="empty">沒有資料</div>'; return; }
   try {
@@ -1895,18 +1909,57 @@ function renderPick2() {
     const q = PK.stock[i.code] || 0, t = PK.transit[i.code] || 0, b = conf[i.code].base;
     return { code: i.code, q, t, b, need: Math.max(0, b - q - t), have: PK.src[i.code] || 0 };
   }).filter(r => r.need > 0);
-  const total = PK.rows.reduce((a, r) => a + r.need, 0);
-  $('#pkTotal').textContent = total;
-  $('#pkGo').disabled = !total || !PK.from;
-  $('#pkBody').innerHTML = PK.rows.length
-    ? `<table class="ov"><thead><tr><th style="text-align:left">品項</th><th>目前</th><th>在途</th><th>基準</th><th>需補</th><th>${esc(storeName(PK.from))}</th></tr></thead><tbody>` +
-      PK.rows.map(r => `<tr><td class="nm">${esc(itemName(r.code))}<small>${esc(r.code)}</small></td><td>${r.q}</td><td>${r.t || '·'}</td><td>${r.b}</td>
-        <td><b>${r.need}</b></td><td class="${r.have < r.need ? 'short' : ''}"><span class="qq">${r.have}</span></td></tr>`).join('') + '</tbody></table>'
-    : '<div class="empty">不用補貨 👍</div>';
+  // 預設只勾「撿貨地點有庫存」的品項，數量取 需補 與 現有 的較小值；要全部帶入請按「全選需補」
+  if (!PK.sel) pkSelect('stock');
+  const needTotal = PK.rows.reduce((a, r) => a + r.need, 0);
+  if (!PK.rows.length) {
+    $('#pkBody').innerHTML = '<div class="empty">不用補貨 👍</div>';
+  } else {
+    $('#pkBody').innerHTML = `
+      <div class="pkbar">
+        <button class="btn sm ghost" data-pksel="all">全選需補</button>
+        <button class="btn sm ghost" data-pksel="stock">只選有庫存</button>
+        <button class="btn sm ghost" data-pksel="none">全不選</button>
+      </div>
+      <p class="muted small" style="margin:6px 0 8px">共 ${PK.rows.length} 項、需補 ${needTotal} 件。勾選的品項才會帶入出貨，數量可在出貨畫面再增減。</p>
+      <table class="ov pk"><thead><tr><th>帶入</th><th style="text-align:left">品項</th><th>目前</th><th>在途</th><th>基準</th><th>需補</th><th>${esc(storeName(PK.from))}</th></tr></thead><tbody>` +
+      PK.rows.map(r => `<tr class="${PK.sel[r.code] ? 'on' : ''}" data-pkrow="${esc(r.code)}"><td><input type="checkbox" ${PK.sel[r.code] ? 'checked' : ''}></td>
+        <td class="nm">${esc(itemName(r.code))}<small>${esc(r.code)}</small></td><td>${r.q}</td><td>${r.t || '·'}</td><td>${r.b}</td>
+        <td><b>${r.need}</b></td><td class="${r.have < r.need ? 'short' : ''}"><span class="qq">${r.have}</span></td></tr>`).join('') + '</tbody></table>';
+  }
+  pkTotals();
 }
+function pkSelect(mode) {
+  PK.sel = {};
+  PK.rows.forEach(r => {
+    const n = mode === 'all' ? r.need : mode === 'stock' ? Math.min(r.need, r.have) : 0;
+    if (n > 0) PK.sel[r.code] = n;
+  });
+}
+function pkTotals() {
+  const sel = PK.sel || {};
+  const items = Object.keys(sel).length, units = Object.values(sel).reduce((a, n) => a + n, 0);
+  $('#pkTotal').textContent = units;
+  $('#pkItems').textContent = items;
+  $('#pkGo').disabled = !units || !PK.from;
+}
+$('#pkBody').addEventListener('click', e => {
+  const b = e.target.closest('[data-pksel]');
+  if (b) { pkSelect(b.dataset.pksel); renderPick2(); return; }
+  const tr = e.target.closest('[data-pkrow]');
+  if (!tr) return;
+  const r = PK.rows.find(x => x.code === tr.dataset.pkrow);
+  if (!r) return;
+  if (PK.sel[r.code]) delete PK.sel[r.code];
+  else PK.sel[r.code] = r.have > 0 ? Math.min(r.need, r.have) : r.need;
+  tr.classList.toggle('on', !!PK.sel[r.code]);
+  tr.querySelector('input').checked = !!PK.sel[r.code];
+  pkTotals();
+});
 $('#pkGo').addEventListener('click', () => {
-  if (!PK.rows.length || !PK.from) return;
-  show('scan', { mgr: { loc: PK.from, kind: '出貨', to: PK.to }, preset: PK.rows.map(r => ({ code: r.code, qty: r.need })) });
+  const preset = PK.rows.filter(r => PK.sel?.[r.code]).map(r => ({ code: r.code, qty: PK.sel[r.code] }));
+  if (!preset.length || !PK.from) return;
+  show('scan', { mgr: { loc: PK.from, kind: '出貨', to: PK.to }, preset });
 });
 
 // ───────── 差異案件：短收、多收、袋子不見 → 管理者結案 ─────────
