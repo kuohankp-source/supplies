@@ -3084,17 +3084,103 @@ function zoneOf(pos) {
   return '';
 }
 const LOC_TYPES = ['主倉庫', '子倉庫', '門市'];
-const CFG_KIND = { items: '品項管理', locs: '地點管理', staff: '人員管理', devices: '裝置管理', admins: '管理者名單' };
-const CF = { kind: 'items', q: '', showOff: false, devices: null, admins: null, reqs: null, form: null };
+const CFG_KIND = { items: '品項管理', bases: '基準量設定', locs: '地點管理', staff: '人員管理', devices: '裝置管理', admins: '管理者名單' };
+const CF = { kind: 'items', q: '', showOff: false, devices: null, admins: null, reqs: null, form: null,
+  bLoc: '', bCat: '', bEdit: {}, bStock: null };
 
 ENTER.cfg = (opts = {}) => {
   if (opts.arg && CFG_KIND[opts.arg]) { CF.kind = opts.arg; CF.q = ''; }
   $('#cfgTitle').textContent = CFG_KIND[CF.kind];
-  $('#cfgAdd').hidden = CF.kind === 'admins';
+  $('#cfgAdd').hidden = CF.kind === 'admins' || CF.kind === 'bases';
+  if (CF.kind === 'bases') { enterBases(); return; }
   renderCfgTools();
   if (CF.kind === 'devices' || CF.kind === 'admins') loadCfgRemote();
   renderCfg();
 };
+
+// ── 基準量設定：選一個地點，一次調整所有品項的基準量（老闆 12-09 要求）──
+function enterBases() {
+  const locs = activeLocations();
+  if (!locs.some(l => l.code === CF.bLoc)) { CF.bLoc = (locs.find(l => l.type === '門市') || locs[0])?.code || ''; CF.bEdit = {}; }
+  const cats = sortedCategories((S.data?.items || []).filter(i => i.active));
+  $('#cfgTools').hidden = false;
+  $('#cfgTools').innerHTML = `
+    <div class="muted small" style="margin-bottom:6px">地點</div>
+    <select id="bLoc">${locs.map(l => opt(l.code, `${l.name}（${l.type}）`, CF.bLoc)).join('')}</select>
+    <div class="row wrap" style="margin-top:8px">
+      <select id="bCat" class="grow" style="width:auto">${opt('', '全部類別', CF.bCat)}${cats.map(c => opt(c, c, CF.bCat)).join('')}</select>
+      <input id="cfgQ" type="search" placeholder="搜尋名稱或代碼" value="${esc(CF.q)}" class="grow" style="width:auto">
+    </div>
+    <p class="muted small" style="margin:8px 0 0">基準量是警戒線：目前＋在途低於基準量才列入待補與低庫存通知；0＝不列入。改完按最下面的「儲存」。</p>`;
+  $('#bLoc').addEventListener('change', async e => {
+    if (Object.keys(CF.bEdit).length && !await confirmBox('這個地點還有沒儲存的修改，要放棄嗎？', '放棄修改', true)) { e.target.value = CF.bLoc; return; }
+    CF.bLoc = e.target.value; CF.bEdit = {}; loadBaseStock();
+  });
+  $('#bCat').addEventListener('change', e => { CF.bCat = e.target.value; renderBases(); });
+  $('#cfgQ').addEventListener('input', e => { CF.q = e.target.value.trim(); renderBases(); });
+  loadBaseStock();
+}
+async function loadBaseStock() {
+  CF.bStock = null;
+  renderBases();
+  try {
+    const st = await F.getDoc(dref('stock', CF.bLoc));
+    CF.bStock = st.data()?.q || {};
+  } catch (e) { CF.bStock = {}; }
+  if (S.view === 'cfg' && CF.kind === 'bases') renderBases();
+}
+function baseOf(code) { return code in CF.bEdit ? CF.bEdit[code] : (Number(locConf(CF.bLoc, code)?.base) || 0); }
+function renderBases() {
+  const items = (S.data?.items || []).filter(i => i.active && (!CF.bCat || i.category === CF.bCat) && match(CF.q, i.name, i.code));
+  const st = CF.bStock;
+  const nEdit = Object.keys(CF.bEdit).length;
+  $('#cfgBody').innerHTML = (sortedCategories(items).map(cat => `<div class="card"><h3>${esc(cat)}</h3>
+      <table class="ov bases"><thead><tr><th style="text-align:left">品項</th><th>目前</th><th>基準量</th></tr></thead><tbody>` +
+      items.filter(i => i.category === cat).map(i => {
+        const b = baseOf(i.code), q = st ? (st[i.code] || 0) : null;
+        return `<tr class="${i.code in CF.bEdit ? 'chg' : ''}"><td class="nm">${esc(i.name)}<small>${esc(i.code)}</small></td>
+          <td class="${q !== null && b > 0 && q < b ? 'short' : ''}">${q === null ? '…' : q}</td>
+          <td><div class="stepper"><button data-bstep="-1" data-code="${esc(i.code)}">−</button>
+            <input data-bcode="${esc(i.code)}" type="number" min="0" step="1" inputmode="numeric" value="${b}">
+            <button data-bstep="1" data-code="${esc(i.code)}">＋</button></div></td></tr>`;
+      }).join('') + '</tbody></table></div>').join('') || '<div class="empty">沒有品項</div>') +
+    `<div class="totalbar"><div class="t">已修改 <b>${nEdit}</b> 項</div>
+      <button class="btn ghost" id="bReset" ${nEdit ? '' : 'disabled'}>還原</button>
+      <button class="btn" id="bSave" ${nEdit ? '' : 'disabled'}>儲存</button></div>`;
+}
+function setBase(code, v) {
+  const orig = Number(locConf(CF.bLoc, code)?.base) || 0;
+  if (v === orig) delete CF.bEdit[code]; else CF.bEdit[code] = v;
+}
+$('#cfgBody').addEventListener('click', async e => {
+  if (CF.kind !== 'bases') return;
+  const st = e.target.closest('[data-bstep]');
+  if (st) {
+    setBase(st.dataset.code, Math.max(0, baseOf(st.dataset.code) + Number(st.dataset.bstep)));
+    renderBases();
+    return;
+  }
+  if (e.target.id === 'bReset') { CF.bEdit = {}; renderBases(); return; }
+  if (e.target.id === 'bSave') {
+    const edits = { ...CF.bEdit }, loc = CF.bLoc;
+    const ok = await cfgRun(() => FB.ops.updateConfig(uid(), ['locationItems'], l => {
+      const m = l.locationItems[loc] = l.locationItems[loc] || {};
+      Object.entries(edits).forEach(([code, base]) => {
+        if (!m[code] && !base) return;   // 原本沒設定、又設成 0：不用寫
+        m[code] = { position: '', zone: '', inUse: '', ...(m[code] || {}), base };
+      });
+    }), `已儲存 ${storeName(loc)} ${Object.keys(edits).length} 項基準量`);
+    if (ok) { CF.bEdit = {}; }
+  }
+}, true);
+$('#cfgBody').addEventListener('change', e => {
+  const inp = e.target.closest('[data-bcode]');
+  if (!inp || CF.kind !== 'bases') return;
+  const v = Number(inp.value);
+  if (!Number.isInteger(v) || v < 0) { toast('基準量要是 0 以上的整數', 'err'); inp.value = baseOf(inp.dataset.bcode); return; }
+  setBase(inp.dataset.bcode, v);
+  renderBases();
+});
 
 function renderCfgTools() {
   const search = ['items', 'devices'].includes(CF.kind);
@@ -3135,6 +3221,7 @@ const match = (q, ...xs) => !q || xs.some(x => String(x || '').toUpperCase().inc
 function renderCfg() {
   const box = $('#cfgBody');
   const k = CF.kind;
+  if (k === 'bases') { renderBases(); return; }
   if (k === 'items') {
     const items = (S.data?.items || []).filter(i => (CF.showOff || i.active) && match(CF.q, i.name, i.code));
     box.innerHTML = sortedCategories(items).map(cat => `<div class="card"><h3>${esc(cat)}</h3><ul class="list">` +
@@ -3187,7 +3274,7 @@ $('#cfgBody').addEventListener('click', async e => {
     return;
   }
   const ed = e.target.closest('[data-edit]');
-  if (!ed) return;
+  if (!ed || CF.kind === 'bases') return;
   const id = ed.dataset.edit;
   ({ items: openItemForm, locs: openLocForm, staff: openStaffForm, devices: openDeviceForm,
      admins: uid => openAdminForm(CF.admins.find(a => a.uid === uid), false) })[CF.kind](id);

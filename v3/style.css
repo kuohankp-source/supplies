@@ -382,3 +382,9 @@ table.ov.pk input[type=checkbox] { width: 22px; height: 22px; }
 /* 取貨清單：倉庫有貨但門市不缺 */
 .pkextra { margin-top: 14px; border-top: 1px dashed var(--line, #ddd); padding-top: 10px; }
 .pkextra summary { cursor: pointer; font-weight: 600; color: var(--muted, #666); }
+
+/* 基準量設定 */
+table.ov.bases tr.chg td { background: #fff7d6; }
+table.ov.bases .stepper { justify-content: center; }
+table.ov.bases .stepper button { border: 0; width: 34px; height: 34px; border-radius: 8px; background: #eef1f5; font-size: 18px; font-weight: 700; }
+table.ov.bases .stepper input { width: 48px; }
