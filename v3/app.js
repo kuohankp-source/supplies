@@ -6,7 +6,7 @@ import {
   getAuth, signInAnonymously, signInWithEmailAndPassword, signOut, connectAuthEmulator
 } from 'https://www.gstatic.com/firebasejs/13.4.0/firebase-auth.js';
 import * as F from 'https://www.gstatic.com/firebasejs/13.4.0/firebase-firestore.js';
-import { makeOps, matchTags, buildPlan } from './ops.js';
+import { makeOps, matchTags, buildPlan, RECON_MAX_ISSUES } from './ops.js';
 
 const CFG = window.SUPPLIES_CONFIG || {};
 const IS_LOCAL = /^(localhost|127\.0\.0\.1|\[::1\])$/.test(location.hostname);
@@ -211,7 +211,11 @@ function fbErr(e) {
   if (e instanceof AppError) return e;
   console.error(e);
   const c = String(e?.code || '');
-  if (c.includes('permission-denied')) return new AppError('denied', '沒有權限執行這個操作（這台裝置的綁定可能已被重設）');
+  if (c === 'offline' || c === 'timeout') return new AppError('network', e.message);
+  if (c.includes('resource-exhausted')) {
+    return new AppError('quota', '今天系統使用量已達上限，台灣時間下午 4 點左右自動恢復。取用的袋子請先照常放進回收桶（不要倒進循環箱），收貨請先用紙筆記下。');
+  }
+  if (c.includes('permission-denied')) return new AppError('denied', '沒有權限執行這個操作。請先把 App 完全關掉再打開（可能是版本太舊），並確認手機日期時間是「自動設定」；還是不行，可能是這台裝置的綁定被重設了，請聯絡店長。');
   if (c.includes('unavailable') || c.includes('network') || c.includes('deadline') || c.includes('offline')) {
     return new AppError('network', '連線失敗，請確認網路後再試一次');
   }
@@ -815,8 +819,10 @@ function groupLines(lines) {
 
 // ── 核對：先數袋子、待確認清單 ──
 // 待確認＝這家店所有「未核對」、沒被沖銷的取用，逐件展開，依時間排序（同品項由最早的開始劃線）
+// 核對一定要讀伺服器上的最新資料：離線時 getDocs 會安靜地回傳舊的（甚至空的）暫存，會變成一堆假補登
 async function loadUnchecked(loc) {
-  const qs = await F.getDocs(F.query(F.collection(FB.db, 'records'),
+  if (!navigator.onLine) throw Object.assign(new Error('目前沒有網路，回收桶核對要連上網路才能做。請先把袋子留在回收桶，連線後再核對。'), { code: 'offline' });
+  const qs = await F.getDocsFromServer(F.query(F.collection(FB.db, 'records'),
     F.where('loc', '==', loc), F.where('check', '==', '未核對')));
   return qs.docs.map(d => {
     const x = d.data({ serverTimestamps: 'estimate' });
@@ -835,10 +841,13 @@ async function loadPend() {
     units.sort((a, b) => a.at - b.at);
     if (S.scan !== sc) return;
     sc.pend = units;
+    sc.pendErr = null;
   } catch (e) {
     if (S.scan !== sc) return;
-    sc.pend = [];
-    toast('讀取待確認清單失敗：' + fbErr(e).message, 'err');
+    // 讀不到就保持「未讀取」並鎖住送出，不能當成「沒有待確認的取用」（會變成整批補登）
+    sc.pend = null;
+    sc.pendErr = fbErr(e).message;
+    toast('讀取待確認清單失敗：' + sc.pendErr, 'err');
   }
   if (S.view === 'scan') { renderCountStep(); renderScanList(); }
 }
@@ -880,7 +889,13 @@ function renderCountStep() {
     $('#cntIn').addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); $('#cntOk').click(); } });
     return;
   }
-  if (sc.pend == null) { box.innerHTML = '<div class="banner info">讀取待確認清單中…</div>'; return; }
+  if (sc.pend == null) {
+    box.innerHTML = sc.pendErr
+      ? `<div class="banner warn">讀取待確認清單失敗：${esc(sc.pendErr)}<br><button class="btn" id="pendRetry" style="margin-top:8px">重新讀取</button></div>`
+      : '<div class="banner info">讀取待確認清單中…</div>';
+    $('#pendRetry')?.addEventListener('click', () => { sc.pendErr = null; renderCountStep(); loadPend(); });
+    return;
+  }
   const n = sc.pend.length, N = sc.counted;
   box.innerHTML = (N === n
     ? `<div class="banner ok">你數了 ${N} 袋，待確認的取用也是 ${n} 件，數量吻合。請逐袋掃描。</div>`
@@ -1419,10 +1434,35 @@ async function respCandidates(loc) {
   return [...set];
 }
 
-function rcMissRows() { return RC.match.rows.filter(r => r.missing); }
+// 有掃沒袋的取用：部分對到袋子的排前面（這種一定要這次處理）
+function rcMissRows() {
+  return RC.match.rows.filter(r => r.missing).sort((a, b) => (b.matched > 0) - (a.matched > 0) || a.at - b.at);
+}
+// 每筆取用目前選了什麼：{ over, lost, any }
+function rcPick(r) {
+  let over = 0, lost = 0;
+  for (let u = 0; u < r.missing; u++) {
+    const v = RC.unit[r.id + '|' + u];
+    if (v === 'over') over++; else if (v === 'lost') lost++;
+  }
+  return { over, lost, any: over + lost > 0 };
+}
+// 「多掃了＋袋子不見」筆數（規則上限是以「筆」算：一筆取用選多掃了算 1、選袋子不見再算 1）
+function rcIssues() {
+  return rcMissRows().reduce((a, r) => { const p = rcPick(r); return a + (p.over ? 1 : 0) + (p.lost ? 1 : 0); }, 0);
+}
+// 選滿上限後，還沒選、而且完全沒對到袋子的取用 → 這次先不處理，留到下次核對
+function rcDeferred() {
+  if (rcIssues() < RECON_MAX_ISSUES) return [];
+  return rcMissRows().filter(r => !r.matched && !rcPick(r).any).map(r => r.id);
+}
 function rcPending() {
+  const defer = rcDeferred();
   let n = 0;
-  rcMissRows().forEach(r => { for (let u = 0; u < r.missing; u++) if (!RC.unit[r.id + '|' + u]) n++; });
+  rcMissRows().forEach(r => {
+    if (defer.includes(r.id)) return;
+    for (let u = 0; u < r.missing; u++) if (!RC.unit[r.id + '|' + u]) n++;
+  });
   return n;
 }
 
@@ -1466,17 +1506,25 @@ function renderRecon() {
   }
   if (miss.length) {
     const units = miss.reduce((a, r) => a + r.missing, 0);
+    const issues = rcIssues(), full = issues >= RECON_MAX_ISSUES;
+    const defer = rcDeferred();
     html += `<div class="card rc miss"><h3>還有 ${units} 件取用沒有對到袋子</h3>
-      <p class="small" style="margin:0 0 6px">請先找找回收桶、桌面、垃圾桶。找到了就按「找到了」回去掃；找不到再逐件選擇。</p>`;
+      <p class="small" style="margin:0 0 6px">請先找找回收桶、桌面、垃圾桶。找到了就按「找到了」回去掃；找不到再逐件選擇。</p>
+      <p class="small ${full ? 'warn-text' : 'muted'}" style="margin:0 0 6px">「多掃了」和「袋子不見」一次最多處理 ${RECON_MAX_ISSUES} 筆，目前 ${issues} 筆。` +
+      (full ? (defer.length ? `<b>已經選滿，剩下 ${defer.length} 筆先不處理，會留到下次核對，並請通知店長。</b>` : '<b>已經選滿。</b>') : '') + '</p>';
     miss.forEach(r => {
+      const p = rcPick(r);
+      const deferred = defer.includes(r.id);
       for (let u = 0; u < r.missing; u++) {
         const k = r.id + '|' + u;
         const v = RC.unit[k];
-        html += `<div class="rcrow"><div class="nm"><b>${esc(itemName(r.code))}</b><small>${esc(fmtTime(new Date(r.at)).slice(5))}・${esc(staffName(r.staff))} 取用</small></div>
+        // 選滿時：會讓筆數再增加的選項不能按（同一筆取用已經選過同一種的不算新增）
+        const offOver = full && !v && !p.over, offLost = full && !v && !p.lost;
+        html += `<div class="rcrow ${deferred ? 'deferred' : ''}"><div class="nm"><b>${esc(itemName(r.code))}</b><small>${esc(fmtTime(new Date(r.at)).slice(5))}・${esc(staffName(r.staff))} 取用${deferred ? '・<b>留到下次核對</b>' : ''}</small></div>
           <div class="pick2">
             <button class="found" data-found="1">找到了</button>
-            <button class="over ${v === 'over' ? 'on' : ''}" data-unit="${esc(k)}" data-v="over">多掃了</button>
-            <button class="lost ${v === 'lost' ? 'on' : ''}" data-unit="${esc(k)}" data-v="lost">袋子不見了</button>
+            <button class="over ${v === 'over' ? 'on' : ''}" data-unit="${esc(k)}" data-v="over" ${offOver ? 'disabled' : ''}>多掃了</button>
+            <button class="lost ${v === 'lost' ? 'on' : ''}" data-unit="${esc(k)}" data-v="lost" ${offLost ? 'disabled' : ''}>袋子不見了</button>
           </div></div>`;
       }
     });
@@ -1496,7 +1544,15 @@ $('#rcBody').addEventListener('click', e => {
     return;
   }
   const u = e.target.closest('[data-unit]');
-  if (u) { RC.unit[u.dataset.unit] = u.dataset.v; renderRecon(); return; }
+  if (u) {
+    if (u.disabled) return;
+    const k = u.dataset.unit;
+    // 再按一次同一個選項＝取消（選滿上限時才能改選別筆）
+    RC.unit[k] = RC.unit[k] === u.dataset.v ? undefined : u.dataset.v;
+    if (!RC.unit[k]) delete RC.unit[k];
+    renderRecon();
+    return;
+  }
   const r = e.target.closest('[data-resp]');
   if (r) { RC.resp = r.dataset.resp || null; renderRecon(); }
 });
@@ -1526,12 +1582,16 @@ $('#rcSubmit').addEventListener('click', async () => {
     choices[r.id] = { over, lost };
   });
   let plan;
-  try { plan = buildPlan(RC.match, RC.tags, choices, RC.resp, RC.cands); } catch (e) { return toast(e.message, 'err'); }
+  const defer = rcDeferred();
+  defer.forEach(id => delete choices[id]);
+  try { plan = buildPlan(RC.match, RC.tags, choices, RC.resp, RC.cands, defer); } catch (e) { return toast(e.message, 'err'); }
+  if (plan.reversals.length + plan.cases.length > RECON_MAX_ISSUES) return toast(`「多掃了」和「袋子不見」超過 ${RECON_MAX_ISSUES} 筆，請取消幾筆`, 'err');
   plan.notify = reconNotify(plan, sc.store, sc.staff);
   plan.summary.counted = sc.counted ?? null;
   const s = plan.summary;
   const ok = await confirmBox(`完成核對？\n\n吻合 ${s.matched} 件` +
-    (s.added ? `\n補登 ${s.added} 件` : '') + (s.over ? `\n多掃沖銷 ${s.over} 件` : '') + (s.lost ? `\n袋子不見 ${s.lost} 件（會通報店長）` : ''), '完成核對');
+    (s.added ? `\n補登 ${s.added} 件` : '') + (s.over ? `\n多掃沖銷 ${s.over} 件` : '') + (s.lost ? `\n袋子不見 ${s.lost} 件（會通報店長）` : '') +
+    (s.deferred ? `\n\n⚠ 還有 ${s.deferred} 件取用超過一次上限，這次先不處理，留到下次核對。請通知店長。` : ''), '完成核對');
   if (!ok) return;
   const done = busy('寫入中…');
   try {
@@ -1543,7 +1603,7 @@ $('#rcSubmit').addEventListener('click', async () => {
     SND.done();
     $('#doneTitle').textContent = '核對完成' + (r.dup ? '（先前已送出）' : '');
     $('#doneList').innerHTML = [
-      ['吻合', s.matched], ['補登', s.added], ['多掃沖銷', s.over], ['袋子不見', s.lost]
+      ['吻合', s.matched], ['補登', s.added], ['多掃沖銷', s.over], ['袋子不見', s.lost], ['留到下次核對', s.deferred]
     ].filter(([, n]) => n).map(([t, n]) => `<li><div class="q">${n}</div><div class="nm"><b>${t}</b></div></li>`).join('') +
       '<li><div class="nm"><b style="font-size:22px;color:#0f766e">請把夾鏈袋放進循環箱</b></div></li>';
     $('#doneAgain').hidden = true;
@@ -1606,6 +1666,7 @@ async function loadRecords() {
 // 店員只能沖銷自己今天、還沒核對的紀錄；管理者可以沖銷任何一筆
 function canReverse(x) {
   if (x.type === '沖銷' || x.reversed || x.type === '出貨' || x.type === '調撥入庫' || x.type === '遺失') return false;
+  if (x.type === '取用' && (x.check === '已核對' || x.check === '核對異常')) return false; // 核對過的取用改用盤點校正
   if (S.admin) return true;
   return !!S.staff && x.staff === S.staff.code && x.ymd === FB.ops.ymd() && (x.check === '未核對' || x.check == null);
 }
@@ -2100,9 +2161,10 @@ $('#ctCreate').addEventListener('click', async () => {
   const p = countPlan(loc, CT.zones);
   if (!Object.keys(p.pos).length) return;
   const open = CT.list.filter(c => c.loc === loc && ['進行中', '待確認'].includes(c.status));
+  // 同一地點同時兩張盤點：門市只看得到一張，兩張都確認還會重複校正 → 直接擋
+  if (open.length) return toast(`「${storeName(loc)}」已經有一張盤點還沒結束（${open[0].status}），請先確認或撤銷那一張`, 'err');
   const scope = CT.zones ? CT.zones.join('、') : '全部';
-  if (!await confirmBox(`在「${storeName(loc)}」發起盤點？\n範圍：${scope}\n共 ${Object.keys(p.pos).length} 個位置、${p.n} 個品項` +
-    (open.length ? `\n\n⚠ 這個地點已經有 ${open.length} 張盤點還沒結束` : ''), '建立')) return;
+  if (!await confirmBox(`在「${storeName(loc)}」發起盤點？\n範圍：${scope}\n共 ${Object.keys(p.pos).length} 個位置、${p.n} 個品項`, '建立')) return;
   const done = busy('建立中…');
   try {
     await FB.ops.createCount({ uid: uid(), countId: 'C' + newBatchId(), loc, scope: CT.zones || '全部', pos: p.pos, expect: p.expect, staff: S.admin.staff || '' });
@@ -2293,8 +2355,16 @@ async function submitCountCell() {
     show('countDetail', back);
     history.replaceState({ view: 'countDetail' }, '', '');
   } catch (e) {
+    if (e?.code === 'changed') {
+      // 這一格已經完成（多半是剛才其實送出成功、只是回應斷線）：清掉本機清單回到盤點明細
+      sc.lines = []; sc.last = null; saveCart();
+      toast(`「${sc.count.pos}」已經完成了（可能剛才已經送出成功），請看盤點進度`, 'ok');
+      show('countDetail', { id: sc.count.id, admin: sc.count.admin, push: false });
+      history.replaceState({ view: 'countDetail' }, '', '');
+      return;
+    }
     const er = fbErr(e);
-    toast(er.code === 'network' ? '送出失敗，掃描結果還在，請再按一次' : er.message, 'err');
+    toast(er.code === 'network' ? er.message + '（掃描結果還在）' : er.message, 'err');
   } finally { done(); }
 }
 
@@ -2739,7 +2809,7 @@ $('#openingList').addEventListener('change', async e => {
   if (!ok) { cb.checked = !on; return; }
   const done = busy('更新中…');
   try {
-    await F.setDoc(dref('settings', loc), { opening: on, by: S.admin.name, at: F.serverTimestamp() });
+    await FB.ops.net(() => F.setDoc(dref('settings', loc), { opening: on, by: S.admin.name, at: F.serverTimestamp() }))();
     touchAdmin();
     if (on) S.opening[loc] = true; else delete S.opening[loc];
     toast(`已${on ? '開啟' : '關閉'}期初模式`, 'ok');

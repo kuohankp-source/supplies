@@ -391,3 +391,6 @@ table.ov.bases .stepper input { width: 48px; }
 table.ov.bases td.cur { white-space: nowrap; }
 table.ov.bases td.cur .short { color: var(--danger); font-weight: 700; }
 table.ov.bases input::placeholder { font-size: 11px; }
+.rc .pick2 button:disabled { opacity: .35; }
+.rc .rcrow.deferred { opacity: .6; }
+.warn-text { color: #b45309; }

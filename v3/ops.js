@@ -170,8 +170,6 @@ export function makeOps(F, db) {
   //   cases:     [{ ref, code, qty, staff }] 「袋子不見了」→ 開差異案件
   //   extra:     [{ code, qty }]             有袋沒掃 → 補登 qty 件（正數，寫入時變負）
   //   resp, respCands, summary, notify（通報文字，沒有就 null）
-  // 安全規則每次寫入能查的文件有上限：「多掃了＋袋子不見」一次最多 12 筆（實測）
-  const RECON_MAX_ISSUES = 12;
   async function reconcile({ uid, device, batchId, loc, staff, plan }) {
     if (plan.reversals.length + plan.cases.length > RECON_MAX_ISSUES) {
       throw new Error(`「多掃了」和「袋子不見」合計超過 ${RECON_MAX_ISSUES} 筆，一次送不出去。請先把桶內標籤重新掃一次；確定沒錯的話請聯絡店長處理。`);
@@ -541,18 +539,36 @@ export function makeOps(F, db) {
     });
   }
 
-  return {
-    ymd, newKey, bindNew, rebind, myDevice, submit, reverse, reconcile, setResp,
-    ship, shipDiffs, receive, cancelShipment, closeCase,
-    createCount, submitCell, countResult, confirmCount, cancelCount,
-    updateConfig, saveDevice, resetDeviceBinding, requestAdmin, approveAdmin, rejectAdmin, updateAdmin, removeAdmin
-  };
+  // 寫入前先擋離線、並加逾時：開了離線暫存後，setDoc／writeBatch 斷網時不會報錯而是一直等，
+  //   畫面會卡在「處理中」。transaction 離線也會重試很久。批次ID防重送，逾時後重送是安全的。
+  const WRITE_TIMEOUT = 20000;
+  function net(fn) {
+    return async (...args) => {
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+        throw Object.assign(new Error('目前沒有網路，這筆還沒送出。請連上網路（Wi-Fi 或手機熱點）後再按一次。'), { code: 'offline' });
+      }
+      let timer;
+      const t = new Promise((_, rej) => {
+        timer = setTimeout(() => rej(Object.assign(new Error('網路回應太久，不確定有沒有送出。請確認網路後重新整理畫面，看紀錄有沒有出現；沒有再送一次（不會重複入帳）。'), { code: 'timeout' })), WRITE_TIMEOUT);
+      });
+      try { return await Promise.race([fn(...args), t]); } finally { clearTimeout(timer); }
+    };
+  }
+  const W = { bindNew, rebind, submit, reverse, reconcile, setResp, ship, receive, cancelShipment, closeCase,
+    createCount, submitCell, confirmCount, cancelCount,
+    updateConfig, saveDevice, resetDeviceBinding, requestAdmin, approveAdmin, rejectAdmin, updateAdmin, removeAdmin };
+  Object.keys(W).forEach(k => { W[k] = net(W[k]); });
+  return { ymd, newKey, myDevice, shipDiffs, countResult, net, ...W };
 }
 
 // 回收桶核對的配對（純計算，不碰資料庫）：
 //   records：這家店所有「未核對」的取用 [{ id, code, qty(負數), at(毫秒), staff, reversed }]
 //   tags：掃到的標籤 { 品項代碼: 件數 }
 // 同一品項由最早的未核對取用開始配對。已被沖銷的取用不需要標籤，直接標成已核對。
+// 安全規則每次寫入能查的文件有上限：「多掃了＋袋子不見」一次最多 12 筆（實測）。
+//   超過時畫面上選滿 12 筆就不能再選，其餘完全沒對到袋子的取用留到下次核對（buildPlan 的 defer）。
+export const RECON_MAX_ISSUES = 12;
+
 export function matchTags(records, tags) {
   const rows = [];
   const reversed = [];
@@ -581,10 +597,16 @@ export function matchTags(records, tags) {
 
 // 把配對結果＋核對人的選擇，組成 reconcile() 要的 plan
 //   choices：{ 取用紀錄ID: { over: 多掃了幾件, lost: 袋子不見幾件 } }，加起來要等於該筆的 missing
-export function buildPlan(match, tags, choices = {}, resp = null, respCands = []) {
+//   defer：這次先不處理的取用紀錄ID（只能是完全沒對到袋子的），維持「未核對」留到下次
+export function buildPlan(match, tags, choices = {}, resp = null, respCands = [], defer = []) {
   const checks = [], reversals = [], cases = [];
-  let over = 0, lost = 0;
+  let over = 0, lost = 0, deferred = 0;
   match.rows.forEach(r => {
+    if (defer.includes(r.id)) {
+      if (r.matched) throw new Error('有對到袋子的取用不能留到下次');
+      deferred += r.missing;
+      return;
+    }
     const c = choices[r.id] || { over: 0, lost: 0 };
     if (r.missing && (c.over || 0) + (c.lost || 0) !== r.missing) throw new Error('還有「有掃沒袋」沒選處理方式');
     if (c.over) { reversals.push({ ref: r.id, code: r.code, qty: c.over, staff: r.staff }); over += c.over; }
@@ -598,7 +620,7 @@ export function buildPlan(match, tags, choices = {}, resp = null, respCands = []
   return {
     checks, reversals, cases, extra,
     resp: added ? resp : null, respCands: added ? respCands : [],
-    summary: { matched: match.matchedTotal, added, over, lost, tags: tagTotal },
+    summary: { matched: match.matchedTotal, added, over, lost, tags: tagTotal, deferred },
     notify: null
   };
 }
