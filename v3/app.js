@@ -460,19 +460,20 @@ $('#bindBtn').addEventListener('click', async () => {
     try {
       r = await FB.ops.bindNew(uid(), code, key);
     } catch (e) {
-      if (pend?.code === code) {
+      const er = fbErr(e);
+      // 只有被規則拒絕（可能是上次其實已綁成功）才用同一把密鑰試 rebind；網路問題直接報錯，不再多等一次逾時
+      if (pend?.code === code && er.code === 'denied') {
         try { await FB.ops.rebind(uid(), code, key); r = { code, key }; } catch (e2) { /* 上次沒綁成功 */ }
       }
       if (!r) {
-        const er = fbErr(e);
         if (er.code === 'denied' || String(e.code).includes('not-found')) throw new AppError('bind', `裝置碼「${code}」不存在，或已經綁定在另一台裝置`);
         throw er;
       }
     }
-    save('sup_bind_pending', null);
     S.device = { code, key: r.key, loc: '', name: '', role: '' };
     save(KEY.device, S.device);
     await refreshDevice();
+    save('sup_bind_pending', null);   // 確定讀得到裝置資料才清掉暫存密鑰
     startListeners();
     toast('綁定完成', 'ok');
     show('home');
@@ -834,7 +835,7 @@ async function loadUnchecked(loc) {
   if (!navigator.onLine) throw Object.assign(new Error('目前沒有網路，回收桶核對要連上網路才能做。請先把袋子留在回收桶，連線後再核對。'), { code: 'offline' });
   // 也加上逾時：網路有連但其實不通時，不會一直卡在「比對中…」
   const qs = await FB.ops.net(() => F.getDocsFromServer(F.query(F.collection(FB.db, 'records'),
-    F.where('loc', '==', loc), F.where('check', '==', '未核對'))))();
+    F.where('loc', '==', loc), F.where('check', '==', '未核對'))), { read: true })();
   return qs.docs.map(d => {
     const x = d.data({ serverTimestamps: 'estimate' });
     return { id: d.id, code: x.code, qty: x.qty, at: x.at?.toMillis ? x.at.toMillis() : Date.now(), staff: x.staff, reversed: !!x.reversedBy, type: x.type };
@@ -1502,10 +1503,12 @@ function renderRecon() {
     const { issues, full, deferred: defer } = st;   // full：合計滿 12 筆
     html += `<div class="card rc miss"><h3>還有 ${units} 件取用沒有對到袋子</h3>
       <p class="small" style="margin:0 0 6px">請先找找回收桶、桌面、垃圾桶。找到了就按「找到了」回去掃；找不到再逐件選擇。</p>
-      <p class="small ${full ? 'warn-text' : 'muted'}" style="margin:0 0 6px">「多掃了」和「袋子不見」一次最多處理 ${RECON_MAX_ISSUES} 筆（其中「多掃了」最多 ${RECON_MAX_OVER} 筆），目前 ${issues} 筆。` +
+      <p class="small ${full || st.overFull ? 'warn-text' : 'muted'}" style="margin:0 0 6px">「多掃了」和「袋子不見」一次最多處理 ${RECON_MAX_ISSUES} 筆（其中「多掃了」最多 ${RECON_MAX_OVER} 筆），目前 ${issues} 筆。` +
       (st.mustLeft ? `上面 ${st.mustLeft} 筆有部分對到袋子，一定要這次選，已先保留額度。` : '') +
       (full ? (defer.length ? `<b>已經選滿，剩下 ${defer.length} 筆先不處理，會留到下次核對，並會通報店長。</b>` : '<b>已經選滿。</b>') : '') +
-      (!full && st.overFull ? `<b>「多掃了」已經選滿 ${RECON_MAX_OVER} 筆。剩下 ${defer.length} 筆可以選「袋子不見了」，或不選、留到下次核對（會通報店長）。</b>` : '') + '</p>' +
+      (!full && st.overFull ? (defer.length
+        ? `<b>「多掃了」已經選滿 ${RECON_MAX_OVER} 筆。剩下 ${defer.length} 筆可以選「袋子不見了」，或不選、留到下次核對（會通報店長）。</b>`
+        : `<b>「多掃了」已經選滿 ${RECON_MAX_OVER} 筆。</b>`) : '') + '</p>' +
       (st.stuck ? `<div class="banner warn">部分對到袋子的取用超過 ${RECON_MAX_ISSUES} 筆，一次送不出去。請先不要把袋子倒進循環箱，聯絡店長處理。</div>` : '');
     miss.forEach(r => {
       const deferred = defer.includes(r.id);
@@ -1582,6 +1585,7 @@ $('#rcSubmit').addEventListener('click', async () => {
   let plan;
   try { plan = buildPlan(RC.match, RC.tags, choices, RC.resp, RC.cands, defer); } catch (e) { return toast(e.message, 'err'); }
   if (plan.reversals.length + plan.cases.length > RECON_MAX_ISSUES) return toast(`「多掃了」和「袋子不見」超過 ${RECON_MAX_ISSUES} 筆，請取消幾筆`, 'err');
+  if (plan.reversals.length > RECON_MAX_OVER) return toast(`「多掃了」超過 ${RECON_MAX_OVER} 筆，請改幾筆或留到下次`, 'err');
   plan.notify = reconNotify(plan, sc.store, sc.staff);
   plan.summary.counted = sc.counted ?? null;
   const s = plan.summary;
@@ -2162,20 +2166,28 @@ $('#ctCreate').addEventListener('click', async () => {
   try {
     // 同一地點同時兩張盤點：門市只看得到一張，兩張都確認還會重複校正 → 直接擋。
     //   向伺服器即時查（畫面上的清單可能還沒載完、或另一位管理者剛建立）
-    const qs = await FB.ops.net(() => F.getDocsFromServer(F.query(F.collection(FB.db, 'counts'), F.where('status', 'in', ['進行中', '待確認']))))();
+    const qs = await FB.ops.net(() => F.getDocsFromServer(F.query(F.collection(FB.db, 'counts'), F.where('status', 'in', ['進行中', '待確認']))), { read: true })();
     // 逾時重按：同一地點同一範圍沿用上次的盤點ID，就算上次其實已建立也不會開出第二張
     const sig = loc + '|' + scope;
     if (CT.pending?.sig !== sig) CT.pending = { sig, id: 'C' + newBatchId() };
-    const open = qs.docs.filter(d => d.data().loc === loc && d.id !== CT.pending.id);
+    if (qs.docs.some(d => d.id === CT.pending.id)) {
+      // 上次逾時那張其實已經建好、而且還沒結束
+      CT.pending = null;
+      loadCounts();
+      return toast('已建立盤點單（上次其實已經送出成功）', 'ok');
+    }
+    const open = qs.docs.filter(d => d.data().loc === loc);
     if (open.length) {
       loadCounts();
       return toast(`「${storeName(loc)}」已經有一張盤點還沒結束（${open[0].data().status}），請先確認或撤銷那一張`, 'err');
     }
-    await FB.ops.createCount({ uid: uid(), countId: CT.pending.id, loc, scope: CT.zones || '全部', pos: p.pos, expect: p.expect, staff: S.admin.staff || '' });
+    const r = await FB.ops.createCount({ uid: uid(), countId: CT.pending.id, loc, scope: CT.zones || '全部', pos: p.pos, expect: p.expect, staff: S.admin.staff || '' });
     CT.pending = null;
     touchAdmin();
-    toast('已建立盤點單', 'ok');
     loadCounts();
+    // 這個ID已存在、但不在「進行中／待確認」→ 上次建好的那張已被撤銷或確認了，這次沒有開新單
+    if (r?.dup) return toast(`上次建立的盤點單已經${r.status || '結束'}，這次沒有開新單。請再按一次「建立」`, 'err');
+    toast('已建立盤點單', 'ok');
   } catch (e) { toast(fbErr(e).message, 'err'); } finally { done(); }
 });
 
@@ -2365,10 +2377,14 @@ async function submitCountCell() {
       //   盤點單被撤銷、或別人先盤完這一格 → 這次掃的沒有送出，要明確告訴店員
       const mine = e.reason === 'done' && e.doneBy?.device === S.device?.code && e.doneBy?.staff === sc.staff;
       sc.lines = []; sc.last = null; saveCart();
-      if (mine) toast(`「${sc.count.pos}」已經完成了（剛才其實已經送出成功），請看盤點進度`, 'ok');
+      if (mine) toast(e.all ? `「${sc.count.pos}」已經完成了（剛才其實已經送出成功），全部位置都完成了` : `「${sc.count.pos}」已經完成了（剛才其實已經送出成功），請看盤點進度`, 'ok');
       else if (e.reason === 'done') toast(`「${sc.count.pos}」已經由 ${staffName(e.doneBy?.staff) || '其他人'} 先完成了，你剛才掃的結果沒有送出`, 'err');
       else toast(e.message, 'err');
-      if (e.reason === 'closed') { show('home', { push: false }); history.replaceState({ view: 'home' }, '', ''); return; }
+      // 盤點單已撤銷，或最後一格完成（全部完成）：門市回首頁；管理者回盤點清單
+      if (e.reason === 'closed' || (mine && e.all)) {
+        const to = sc.count.admin ? 'counts' : 'home';
+        show(to, { push: false }); history.replaceState({ view: to }, '', ''); return;
+      }
       show('countDetail', { id: sc.count.id, admin: sc.count.admin, push: false });
       history.replaceState({ view: 'countDetail' }, '', '');
       return;

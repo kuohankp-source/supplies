@@ -4,7 +4,7 @@
 // 所有「寫紀錄＋改庫存」都在同一個 transaction 內完成；批次ID＝batches 文件ID，重送不會重複寫入。
 
 export function makeOps(F, db, opts = {}) {
-  const { doc, getDoc, runTransaction, writeBatch, serverTimestamp } = F;
+  const { doc, getDoc, runTransaction, serverTimestamp } = F;
 
   // 台北時間的日期數字，例如 20261206（和安全規則的 ymd() 一致）
   function ymd(date = new Date()) {
@@ -443,13 +443,17 @@ export function makeOps(F, db, opts = {}) {
   //   countId 由呼叫端保留：逾時重按用同一個ID，不會開出兩張。
   async function createCount({ uid, countId, loc, scope, pos, expect, staff }) {
     const ref = doc(db, 'counts', countId);
-    if ((await F.getDocFromServer(ref).catch(() => null))?.exists()) return { dup: true };
-    await writeOnly(tx => tx.set(ref, {
-      loc, scope, pos, expect, done: {}, lastCell: null, status: '進行中',
-      by: uid, staff: staff || '', at: serverTimestamp(), ymd: ymd(),
-      closeAt: null, closeBy: null, closeStaff: null, closeBatch: null, adj: null
-    }));
-    return { dup: false };
+    // 在同一個 transaction 裡先看這個ID是否已存在（上次逾時其實已建好）：已存在就回傳它目前的狀態，不覆寫
+    return runTransaction(db, async tx => {
+      const s = await tx.get(ref);
+      if (s.exists()) return { dup: true, status: s.data().status };
+      tx.set(ref, {
+        loc, scope, pos, expect, done: {}, lastCell: null, status: '進行中',
+        by: uid, staff: staff || '', at: serverTimestamp(), ymd: ymd(),
+        closeAt: null, closeBy: null, closeStaff: null, closeBatch: null, adj: null
+      });
+      return { dup: false };
+    });
   }
 
   // 送出一格：got＝{ 品項代碼: 實盤件數 }（掃到的才放）。
@@ -460,11 +464,16 @@ export function makeOps(F, db, opts = {}) {
       const c = (await tx.get(cRef)).data();
       if (!c) throw new Error('找不到這張盤點單');
       //   reason：closed＝盤點單已撤銷或結束；done＝這一格已完成（doneBy 是誰完成的，前端用來判斷是不是自己剛才送出成功）
-      if (c.status !== '進行中') {
-        throw Object.assign(new Error(c.status === '已撤銷' ? '這張盤點單已被撤銷，剛才掃的結果沒有送出' : '這張盤點單已經結束了，剛才掃的結果沒有送出'), { code: 'changed', reason: 'closed' });
+      //   順序：先看撤銷 → 再看這一格是否已完成（最後一格完成時盤點單會同時變成「待確認」，
+      //   逾時重送要能認出是自己剛才送成功的）→ 最後才擋其他非進行中狀態。
+      if (c.status === '已撤銷') {
+        throw Object.assign(new Error('這張盤點單已被撤銷，剛才掃的結果沒有送出'), { code: 'changed', reason: 'closed' });
       }
       if (!(key in c.pos)) throw new Error('沒有這個位置');
-      if (c.done?.[key]) throw Object.assign(new Error('這個位置已經有人盤點完成了'), { code: 'changed', reason: 'done', doneBy: c.done[key] });
+      if (c.done?.[key]) throw Object.assign(new Error('這個位置已經有人盤點完成了'), { code: 'changed', reason: 'done', doneBy: c.done[key], all: c.status !== '進行中' });
+      if (c.status !== '進行中') {
+        throw Object.assign(new Error('這張盤點單已經結束了，剛才掃的結果沒有送出'), { code: 'changed', reason: 'closed' });
+      }
       // sys＝送出當下整份系統庫存（安全規則直接比對，不能竄改）
       const sys = (await tx.get(doc(db, 'stock', c.loc))).data()?.q || {};
       const g = {};
@@ -560,18 +569,24 @@ export function makeOps(F, db, opts = {}) {
   // 寫入前先擋離線、並加逾時：開了離線暫存後，setDoc／writeBatch 斷網時不會報錯而是一直等，
   //   畫面會卡在「處理中」。transaction 離線也會重試很久。批次ID防重送，逾時後重送是安全的。
   const WRITE_TIMEOUT = opts.timeout || 20000;
-  function net(fn) {
+  //   read＝true 用在純讀取：提示文字改成讀取失敗，不提「有沒有送出」。
+  function net(fn, { read = false } = {}) {
     return async (...args) => {
       if (typeof navigator !== 'undefined' && navigator.onLine === false) {
-        throw Object.assign(new Error('目前沒有網路，這筆還沒送出。請連上網路（Wi-Fi 或手機熱點）後再按一次。'), { code: 'offline' });
+        throw Object.assign(new Error(read ? '目前沒有網路，讀不到資料。請連上網路（Wi-Fi 或手機熱點）後再試一次。'
+          : '目前沒有網路，這筆還沒送出。請連上網路（Wi-Fi 或手機熱點）後再按一次。'), { code: 'offline' });
       }
       let timer;
       const t = new Promise((_, rej) => {
-        timer = setTimeout(() => rej(Object.assign(new Error('網路回應太久，不確定有沒有送出。請確認網路後重新整理畫面，看紀錄有沒有出現；沒有再送一次（不會重複入帳）。'), { code: 'timeout' })), WRITE_TIMEOUT);
+        timer = setTimeout(() => rej(Object.assign(new Error(read ? '網路回應太久，讀取失敗。請確認網路後再試一次。'
+          : '網路回應太久，不確定有沒有送出。請確認網路後重新整理畫面，看紀錄有沒有出現；沒有再送一次（不會重複入帳）。'), { code: 'timeout' })), WRITE_TIMEOUT);
       });
-      const p = fn(...args);
-      p.catch(() => {});   // 逾時後原本的請求才失敗時，不要變成未處理的錯誤
-      try { return await Promise.race([p, t]); } finally { clearTimeout(timer); }
+      try {
+        // fn 同步丟錯也包成 Promise，計時器一定會在 finally 清掉
+        const p = Promise.resolve().then(() => fn(...args));
+        p.catch(() => {});   // 逾時後原本的請求才失敗時，不要變成未處理的錯誤
+        return await Promise.race([p, t]);
+      } finally { clearTimeout(timer); t.catch(() => {}); }
     };
   }
   const W = { bindNew, rebind, submit, reverse, reconcile, setResp, setOpening, ship, receive, cancelShipment, closeCase,
