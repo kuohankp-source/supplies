@@ -17,6 +17,7 @@
     <span id="netDot" class="netdot" title="連線狀態"></span>
     <div id="storeLabel"></div>
     <button id="adminBadge" hidden>管理者</button>
+    <button id="helpBtn" aria-label="使用說明" title="使用說明">？</button>
   </header>
 
   <main>
@@ -454,6 +455,17 @@
       </div>
     </section>
   </main>
+
+  <!-- 使用說明（蓋在畫面上，不切換畫面，掃到一半打開也不會中斷） -->
+  <div id="helpPanel" hidden role="dialog" aria-label="使用說明">
+    <div class="viewhead">
+      <button class="back" id="helpClose">← 關閉</button>
+      <h2>使用說明</h2>
+    </div>
+    <input id="helpSearch" type="search" placeholder="搜尋，例如：沖銷、核對、沒有權限" autocomplete="off">
+    <div class="chips" id="helpCats"></div>
+    <div id="helpBody"></div>
+  </div>
 
   <div id="busy" hidden><div class="spinner"></div><div id="busyMsg">處理中…</div></div>
   <div id="toast"></div>

@@ -7,6 +7,7 @@ import {
 } from 'https://www.gstatic.com/firebasejs/13.4.0/firebase-auth.js';
 import * as F from 'https://www.gstatic.com/firebasejs/13.4.0/firebase-firestore.js';
 import { makeOps, matchTags, buildPlan, reconState, RECON_MAX_ISSUES, RECON_MAX_OVER } from './ops.js';
+import { HELP } from './help.js';
 
 const CFG = window.SUPPLIES_CONFIG || {};
 const IS_LOCAL = /^(localhost|127\.0\.0\.1|\[::1\])$/.test(location.hostname);
@@ -408,6 +409,7 @@ function show(view, opts = {}) {
 }
 
 window.addEventListener('popstate', e => {
+  if (HP.open) { closeHelp(); return; }   // 說明開著時，返回鍵只關說明
   const v = e.state?.view;
   if (S.view === 'bind') { history.pushState({ view: 'bind' }, '', ''); return; }
   show(v && v !== 'done' ? v : 'home', { push: false });
@@ -433,6 +435,70 @@ function renderTopbar() {
   if (S.admin) $('#adminBadge').textContent = '管理者：' + S.admin.name;
 }
 $('#adminBadge').addEventListener('click', () => show('admin'));
+
+// ───────────────────────── 使用說明（？） ─────────────────────────
+// 蓋在目前畫面上，不切換畫面：掃到一半打開、關掉後清單和鏡頭狀態都還在。
+const HP = { open: false, cat: '', q: '' };
+function helpCats() { return HELP.filter(c => !c.admin || S.admin); }
+// 依目前畫面先打開相關的分類
+function helpCatFor() {
+  const v = S.view, k = S.scan?.kind;
+  if (v === 'scan') return k === '取用' ? '取用' : k === '收貨' || k === '入庫' ? '入庫' : k === '核對' ? '回收桶核對' : k === '盤點' ? '盤點' : (S.admin ? '管理：日常' : '開始使用');
+  if (v === 'recvList') return '入庫';
+  if (v === 'recon') return '回收桶核對';
+  if (v === 'records') return '記錄與沖銷';
+  if (v === 'countDetail') return S.admin ? '管理：日常' : '盤點';
+  if (v === 'cfg' || v === 'cfgForm') return '管理：設定與緊急';
+  if (isAdminView(v) && S.admin) return '管理：日常';
+  return '開始使用';
+}
+function helpText(s) {
+  return esc(s).replace(/\*\*([^*]+)\*\*/g, '<b>$1</b>');
+}
+function renderHelp() {
+  const cats = helpCats();
+  if (!cats.some(c => c.cat === HP.cat)) HP.cat = cats[0].cat;
+  const q = HP.q.trim().toLowerCase();
+  $('#helpCats').innerHTML = cats.map(c => `<button class="chip ${!q && c.cat === HP.cat ? 'on' : ''}" data-hcat="${esc(c.cat)}">${esc(c.cat)}</button>`).join('');
+  const item = (it, open) => `<details class="hq" ${open ? 'open' : ''}><summary>${esc(it.q)}</summary><div class="ha">${
+    it.a.map(x => `<p class="${/^\d+\. /.test(x) ? 'st' : ''}">${helpText(x)}</p>`).join('')}</div></details>`;
+  let html;
+  if (q) {
+    const hits = [];
+    cats.forEach(c => c.items.forEach(it => { if ((it.q + it.a.join('')).toLowerCase().includes(q)) hits.push([c.cat, it]); }));
+    html = hits.length ? hits.map(([c, it]) => `<div class="hcat">${esc(c)}</div>` + item(it, true)).join('')
+      : '<div class="card center muted">找不到相關說明，換個字試試看。</div>';
+  } else {
+    const c = cats.find(x => x.cat === HP.cat);
+    html = c.items.map((it, i) => item(it, i === 0)).join('');
+  }
+  $('#helpBody').innerHTML = html;
+}
+function openHelp() {
+  if (HP.open) return;
+  HP.open = true;
+  HP.cat = helpCatFor();
+  HP.q = '';
+  $('#helpSearch').value = '';
+  renderHelp();
+  $('#helpPanel').hidden = false;
+  $('#helpPanel').scrollTop = 0;
+  history.pushState({ view: S.view, help: true }, '', '');
+}
+function closeHelp() {
+  HP.open = false;
+  $('#helpPanel').hidden = true;
+}
+$('#helpBtn').addEventListener('click', openHelp);
+$('#helpClose').addEventListener('click', () => history.back());
+$('#helpCats').addEventListener('click', e => {
+  const b = e.target.closest('[data-hcat]');
+  if (!b) return;
+  HP.cat = b.dataset.hcat; HP.q = ''; $('#helpSearch').value = '';
+  renderHelp();
+  $('#helpPanel').scrollTop = 0;
+});
+$('#helpSearch').addEventListener('input', e => { HP.q = e.target.value; renderHelp(); });
 
 // ───────────────────────── 裝置綁定 ─────────────────────────
 
@@ -1074,7 +1140,7 @@ $('#scanList').addEventListener('click', e => {
 
 let lastBad = { code: '', at: 0 };
 function handleCode(raw, source) {
-  if (S.view !== 'scan' || !S.scan) return;
+  if (S.view !== 'scan' || !S.scan || HP.open) return;   // 說明開著時鏡頭讀到的不算
   const code = String(raw || '').trim().toUpperCase().replace(/\s+/g, '');
   if (!code) return;
   if (S.scan.state === 'confirm') {
@@ -1138,7 +1204,7 @@ $('#manualCode').addEventListener('keydown', e => {
 // 藍牙掃碼槍（鍵盤模式）：一串字元加 Enter
 let kb = { buf: '', at: 0 };
 document.addEventListener('keydown', e => {
-  if (S.view !== 'scan') return;
+  if (S.view !== 'scan' || HP.open) return;   // 說明開著時不收掃碼槍輸入
   const tag = (e.target.tagName || '').toLowerCase();
   if (tag === 'input' || tag === 'select' || tag === 'textarea') return;
   const now = Date.now();

@@ -394,3 +394,24 @@ table.ov.bases input::placeholder { font-size: 11px; }
 .rc .pick2 button:disabled { opacity: .35; }
 .rc .rcrow.deferred { opacity: .6; }
 .warn-text { color: #b45309; }
+
+/* 使用說明 */
+#helpBtn {
+  border: 1px solid rgba(255,255,255,.5); background: transparent; color: #fff;
+  width: 30px; height: 30px; border-radius: 50%; font-size: 16px; font-weight: 700; padding: 0; flex: none;
+}
+#helpPanel {
+  position: fixed; inset: 0; z-index: 60; overflow-y: auto;
+  background: var(--bg, #f3f5f7); padding: 12px 14px 40px;
+}
+#helpSearch { width: 100%; box-sizing: border-box; margin: 4px 0 10px; padding: 10px 12px; border: 1px solid var(--line); border-radius: 10px; font-size: 16px; background: #fff; }
+#helpPanel .chips { margin-bottom: 10px; }
+details.hq { background: #fff; border: 1px solid var(--line); border-radius: 12px; margin-bottom: 8px; }
+details.hq > summary { padding: 12px 14px; font-weight: 700; cursor: pointer; list-style: none; }
+details.hq > summary::-webkit-details-marker { display: none; }
+details.hq > summary::after { content: '＋'; float: right; color: #888; }
+details.hq[open] > summary::after { content: '－'; }
+details.hq .ha { padding: 0 14px 12px; line-height: 1.6; }
+details.hq .ha p { margin: 0 0 6px; }
+details.hq .ha p.st { padding-left: 1.4em; text-indent: -1.4em; }
+#helpBody .hcat { font-size: 13px; color: #777; margin: 14px 4px 6px; }
