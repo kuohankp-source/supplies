@@ -3,7 +3,7 @@
 //
 // 所有「寫紀錄＋改庫存」都在同一個 transaction 內完成；批次ID＝batches 文件ID，重送不會重複寫入。
 
-export function makeOps(F, db) {
+export function makeOps(F, db, opts = {}) {
   const { doc, getDoc, runTransaction, writeBatch, serverTimestamp } = F;
 
   // 台北時間的日期數字，例如 20261206（和安全規則的 ymd() 一致）
@@ -20,21 +20,21 @@ export function makeOps(F, db) {
 
   // 第一次綁定：寫入裝置密鑰（deviceKeys，任何人都讀不到）＋綁定時間＋自己的綁定紀錄（同一批）。
   // 裝置碼不存在、已停用或已被綁定時會被規則拒絕。
-  async function bindNew(uid, code) {
-    const key = newKey();
-    const wb = writeBatch(db);
-    wb.set(doc(db, 'deviceKeys', code), { key });
-    wb.update(doc(db, 'devices', code), { boundAt: serverTimestamp(), boundUid: uid });
-    wb.set(doc(db, 'bindings', uid), { code, key, at: serverTimestamp() });
-    await wb.commit();
+  //   key 可由呼叫端先產生並存在手機上：逾時後其實已綁成功時，重試可以用同一把密鑰 rebind。
+  // 這類「只寫不讀」的寫入一律用 transaction：離線時會直接失敗，不會排進離線佇列、事後偷偷送出。
+  function writeOnly(fn) { return runTransaction(db, async tx => { fn(tx); }); }
+  async function bindNew(uid, code, key = newKey()) {
+    await writeOnly(tx => {
+      tx.set(doc(db, 'deviceKeys', code), { key });
+      tx.update(doc(db, 'devices', code), { boundAt: serverTimestamp(), boundUid: uid });
+      tx.set(doc(db, 'bindings', uid), { code, key, at: serverTimestamp() });
+    });
     return { code, key };
   }
 
   // 重新登入後（例如管理者登出、換成匿名身分），用手機上保存的裝置碼＋密鑰重新綁定
   async function rebind(uid, code, key) {
-    const wb = writeBatch(db);
-    wb.set(doc(db, 'bindings', uid), { code, key, at: serverTimestamp() });
-    await wb.commit();
+    await writeOnly(tx => tx.set(doc(db, 'bindings', uid), { code, key, at: serverTimestamp() }));
   }
 
   // 讀自己的裝置資料（地點、名稱、角色）
@@ -83,28 +83,36 @@ export function makeOps(F, db) {
   }
   // 重設綁定：密鑰清空（舊的綁定立即失效），這個裝置碼可以重新綁到另一台
   async function resetDeviceBinding(uid, code) {
-    const wb = writeBatch(db);
-    wb.set(doc(db, 'deviceKeys', code), { key: '' });
-    wb.update(doc(db, 'devices', code), { boundAt: null, boundUid: null, at: serverTimestamp(), by: uid });
-    await wb.commit();
+    await writeOnly(tx => {
+      tx.set(doc(db, 'deviceKeys', code), { key: '' });
+      tx.update(doc(db, 'devices', code), { boundAt: null, boundUid: null, at: serverTimestamp(), by: uid });
+    });
   }
 
   // ───── 管理者名單 ─────
   // Email 帳號在已綁定的裝置登入、但還不是管理者：送出申請，等現有管理者核准
   async function requestAdmin(uid, email) {
-    await F.setDoc(doc(db, 'adminRequests', uid), { email, at: serverTimestamp() });
+    await writeOnly(tx => tx.set(doc(db, 'adminRequests', uid), { email, at: serverTimestamp() }));
   }
+  // 管理者一定要對應一位人員：所有紀錄都記在人員名下，沒有人員代碼的管理者每個操作都會被規則擋下
+  function needStaff(staff) { if (!staff) throw new Error('請選擇這位管理者對應的人員代碼'); }
   async function approveAdmin(byUid, uid, { name, staff, email }) {
-    const wb = writeBatch(db);
-    wb.set(doc(db, 'admins', uid), { name, staff, email, at: serverTimestamp(), by: byUid });
-    wb.delete(doc(db, 'adminRequests', uid));
-    await wb.commit();
+    needStaff(staff);
+    await writeOnly(tx => {
+      tx.set(doc(db, 'admins', uid), { name, staff, email, at: serverTimestamp(), by: byUid });
+      tx.delete(doc(db, 'adminRequests', uid));
+    });
   }
-  async function rejectAdmin(uid) { await F.deleteDoc(doc(db, 'adminRequests', uid)); }
+  async function rejectAdmin(uid) { await writeOnly(tx => tx.delete(doc(db, 'adminRequests', uid))); }
   async function updateAdmin(byUid, uid, { name, staff, email }) {
-    await F.setDoc(doc(db, 'admins', uid), { name, staff, email: email || '', at: serverTimestamp(), by: byUid });
+    needStaff(staff);
+    await writeOnly(tx => tx.set(doc(db, 'admins', uid), { name, staff, email: email || '', at: serverTimestamp(), by: byUid }));
   }
-  async function removeAdmin(uid) { await F.deleteDoc(doc(db, 'admins', uid)); }
+  async function removeAdmin(uid) { await writeOnly(tx => tx.delete(doc(db, 'admins', uid))); }
+  // 期初模式開關（各地點）
+  async function setOpening(loc, on, byName) {
+    await writeOnly(tx => tx.set(doc(db, 'settings', loc), { opening: on, by: byName, at: serverTimestamp() }));
+  }
 
   // 整批寫入：入庫（期初）、取用、進貨……
   // lines：[{ code, qty }]，同一品項請先合併；qty 帶正負號
@@ -147,6 +155,9 @@ export function makeOps(F, db) {
       const o = oSnap.data();
       if (!o) throw new Error('找不到這筆紀錄');
       if (o.reversedBy) throw new Error('這筆已經沖銷過了');
+      if (o.type === '取用' && (o.check === '已核對' || o.check === '核對異常')) {
+        throw Object.assign(new Error('這筆取用已經做過回收桶核對，不能沖銷；數量有誤請用盤點校正'), { code: 'changed' });
+      }
       const sRef = doc(db, 'stock', o.loc);
       await tx.get(sRef);
       const id = `${batchId}-${o.code}`;
@@ -173,6 +184,9 @@ export function makeOps(F, db) {
   async function reconcile({ uid, device, batchId, loc, staff, plan }) {
     if (plan.reversals.length + plan.cases.length > RECON_MAX_ISSUES) {
       throw new Error(`「多掃了」和「袋子不見」合計超過 ${RECON_MAX_ISSUES} 筆，一次送不出去。請先把桶內標籤重新掃一次；確定沒錯的話請聯絡店長處理。`);
+    }
+    if (plan.reversals.length > RECON_MAX_OVER) {
+      throw new Error(`「多掃了」一次最多 ${RECON_MAX_OVER} 筆，請把多的改到下次核對。`);
     }
     return runTransaction(db, async tx => {
       const bRef = doc(db, 'batches', batchId);
@@ -230,7 +244,7 @@ export function makeOps(F, db) {
 
   // 管理者指定補登的責任人
   async function setResp(recordId, resp) {
-    await F.updateDoc(doc(db, 'records', recordId), { resp });
+    await writeOnly(tx => tx.update(doc(db, 'records', recordId), { resp }));
   }
 
   // ───── 調撥（C 階段）─────
@@ -426,14 +440,15 @@ export function makeOps(F, db) {
   //   done   { 格子編號: { staff, device, by, at } } 已完成的格子
   //   status 進行中 → 待確認（全部格子完成）→ 已確認／已撤銷
   // 每一格的結果 counts/{盤點ID}/cells/{格子編號}：got 實盤件數、sys 送出當下系統數量（盲盤：只有管理者讀得到）。
+  //   countId 由呼叫端保留：逾時重按用同一個ID，不會開出兩張。
   async function createCount({ uid, countId, loc, scope, pos, expect, staff }) {
     const ref = doc(db, 'counts', countId);
-    if ((await getDoc(ref).catch(() => null))?.exists()) return { dup: true };
-    await F.setDoc(ref, {
+    if ((await F.getDocFromServer(ref).catch(() => null))?.exists()) return { dup: true };
+    await writeOnly(tx => tx.set(ref, {
       loc, scope, pos, expect, done: {}, lastCell: null, status: '進行中',
       by: uid, staff: staff || '', at: serverTimestamp(), ymd: ymd(),
       closeAt: null, closeBy: null, closeStaff: null, closeBatch: null, adj: null
-    });
+    }));
     return { dup: false };
   }
 
@@ -444,9 +459,12 @@ export function makeOps(F, db) {
       const cRef = doc(db, 'counts', countId);
       const c = (await tx.get(cRef)).data();
       if (!c) throw new Error('找不到這張盤點單');
-      if (c.status !== '進行中') throw Object.assign(new Error(c.status === '已撤銷' ? '這張盤點單已被撤銷' : '這張盤點單已經結束了'), { code: 'changed' });
+      //   reason：closed＝盤點單已撤銷或結束；done＝這一格已完成（doneBy 是誰完成的，前端用來判斷是不是自己剛才送出成功）
+      if (c.status !== '進行中') {
+        throw Object.assign(new Error(c.status === '已撤銷' ? '這張盤點單已被撤銷，剛才掃的結果沒有送出' : '這張盤點單已經結束了，剛才掃的結果沒有送出'), { code: 'changed', reason: 'closed' });
+      }
       if (!(key in c.pos)) throw new Error('沒有這個位置');
-      if (c.done?.[key]) throw Object.assign(new Error('這一格已經有人盤點完成了'), { code: 'changed' });
+      if (c.done?.[key]) throw Object.assign(new Error('這個位置已經有人盤點完成了'), { code: 'changed', reason: 'done', doneBy: c.done[key] });
       // sys＝送出當下整份系統庫存（安全規則直接比對，不能竄改）
       const sys = (await tx.get(doc(db, 'stock', c.loc))).data()?.q || {};
       const g = {};
@@ -541,7 +559,7 @@ export function makeOps(F, db) {
 
   // 寫入前先擋離線、並加逾時：開了離線暫存後，setDoc／writeBatch 斷網時不會報錯而是一直等，
   //   畫面會卡在「處理中」。transaction 離線也會重試很久。批次ID防重送，逾時後重送是安全的。
-  const WRITE_TIMEOUT = 20000;
+  const WRITE_TIMEOUT = opts.timeout || 20000;
   function net(fn) {
     return async (...args) => {
       if (typeof navigator !== 'undefined' && navigator.onLine === false) {
@@ -551,10 +569,12 @@ export function makeOps(F, db) {
       const t = new Promise((_, rej) => {
         timer = setTimeout(() => rej(Object.assign(new Error('網路回應太久，不確定有沒有送出。請確認網路後重新整理畫面，看紀錄有沒有出現；沒有再送一次（不會重複入帳）。'), { code: 'timeout' })), WRITE_TIMEOUT);
       });
-      try { return await Promise.race([fn(...args), t]); } finally { clearTimeout(timer); }
+      const p = fn(...args);
+      p.catch(() => {});   // 逾時後原本的請求才失敗時，不要變成未處理的錯誤
+      try { return await Promise.race([p, t]); } finally { clearTimeout(timer); }
     };
   }
-  const W = { bindNew, rebind, submit, reverse, reconcile, setResp, ship, receive, cancelShipment, closeCase,
+  const W = { bindNew, rebind, submit, reverse, reconcile, setResp, setOpening, ship, receive, cancelShipment, closeCase,
     createCount, submitCell, confirmCount, cancelCount,
     updateConfig, saveDevice, resetDeviceBinding, requestAdmin, approveAdmin, rejectAdmin, updateAdmin, removeAdmin };
   Object.keys(W).forEach(k => { W[k] = net(W[k]); });
@@ -568,6 +588,56 @@ export function makeOps(F, db) {
 // 安全規則每次寫入能查的文件有上限：「多掃了＋袋子不見」一次最多 12 筆（實測）。
 //   超過時畫面上選滿 12 筆就不能再選，其餘完全沒對到袋子的取用留到下次核對（buildPlan 的 defer）。
 export const RECON_MAX_ISSUES = 12;
+// 「多掃了」每一筆要多查 2 次原紀錄，比「袋子不見」耗規則讀取次數：模擬器實測全選多掃了最多 9 筆（10 筆就被拒），
+//   9 筆多掃了＋3 筆袋子不見可以（2026-12-09）。
+export const RECON_MAX_OVER = 9;
+
+// 回收桶核對「選擇處理方式」畫面的狀態（純計算，畫面和測試共用）
+//   rows：matchTags() 的 rows 裡 missing > 0 的；unit：{ '紀錄ID|第幾件': 'over'|'lost' }
+//   筆數算法和規則一致：一筆取用選了「多掃了」算 1，選了「袋子不見」再算 1。
+//   「部分對到袋子」的取用（matched > 0）一定要這次處理，所以先替它們保留額度（每筆至少 1）。
+//   額度用完時，還沒選、完全沒對到袋子的取用 → 留到下次核對。
+export function reconState(rows, unit, max = RECON_MAX_ISSUES, maxOver = RECON_MAX_OVER) {
+  const pick = (r, un = unit) => {
+    let over = 0, lost = 0;
+    for (let u = 0; u < r.missing; u++) {
+      const v = un[r.id + '|' + u];
+      if (v === 'over') over++; else if (v === 'lost') lost++;
+    }
+    return { over, lost, any: over + lost > 0 };
+  };
+  const count = un => {
+    let issues = 0, mustLeft = 0, overRows = 0;
+    rows.forEach(r => {
+      const p = pick(r, un);
+      issues += (p.over ? 1 : 0) + (p.lost ? 1 : 0);
+      if (p.over) overRows++;
+      if (r.matched && !p.any) mustLeft++;
+    });
+    return { issues, mustLeft, overRows };
+  };
+  const { issues, mustLeft, overRows } = count(unit);
+  const full = issues + mustLeft >= max;
+  // 合計滿了、或「多掃了」滿了：還沒選、完全沒對到袋子的可以留到下次（多掃了滿了時，也還可以改選「袋子不見」）
+  const overFull = overRows >= maxOver;
+  const deferred = (full || overFull) ? rows.filter(r => !r.matched && !pick(r).any).map(r => r.id) : [];
+  let pending = 0;
+  rows.forEach(r => {
+    if (deferred.includes(r.id)) return;
+    for (let u = 0; u < r.missing; u++) if (!unit[r.id + '|' + u]) pending++;
+  });
+  // 按下某個選項後會不會超過上限（再按一次同一個＝取消，一定可以）
+  const canPick = (r, u, v) => {
+    const k = r.id + '|' + u;
+    if (unit[k] === v) return true;
+    const c = count({ ...unit, [k]: v });
+    return c.issues + c.mustLeft <= max && c.overRows <= maxOver;
+  };
+  return {
+    issues, mustLeft, overRows, full, overFull, deferred, pending, canPick, pick,
+    stuck: rows.filter(r => r.matched).length > max   // 部分對到袋子的取用本身就超過上限
+  };
+}
 
 export function matchTags(records, tags) {
   const rows = [];

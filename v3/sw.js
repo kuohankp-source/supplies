@@ -1,6 +1,6 @@
 // Service worker：讓 App 可安裝、開啟更快。
 // 每次修改前端檔案都要把 CACHE_VERSION 加 1，已安裝的裝置才會拿到新版。
-const CACHE_VERSION = 'supplies3-v16';
+const CACHE_VERSION = 'supplies3-v17';
 const SHELL = ['./', 'index.html', 'style.css', 'app.js', 'ops.js', 'config.js', 'manifest.webmanifest', 'icons/icon-192.png'];
 
 self.addEventListener('install', e => {
@@ -45,7 +45,7 @@ self.addEventListener('fetch', e => {
             return res;
           }
           // 網站暫時故障（404／5xx）：有快取就用快取，不要把錯誤頁給店員看
-          return (await caches.match(req)) || res;
+          return (await caches.match(req)) || (req.mode === 'navigate' && await caches.match('index.html')) || res;
         })
         .catch(() => caches.match(req).then(r => r || caches.match('index.html')))
     );
